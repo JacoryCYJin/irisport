@@ -85,6 +85,30 @@ pub fn workbuddy_home() -> PathBuf {
     }
 }
 
+pub fn antigravity_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("ANTIGRAVITY_HOME") {
+        return PathBuf::from(home);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".gemini/antigravity"),
+        None => PathBuf::from(".gemini/antigravity"),
+    }
+}
+
+pub fn antigravity_config_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("ANTIGRAVITY_CONFIG_HOME") {
+        return PathBuf::from(home);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".gemini/config"),
+        None => PathBuf::from(".gemini/config"),
+    }
+}
+
+pub fn antigravity_hooks_path() -> PathBuf {
+    antigravity_config_home().join("hooks.json")
+}
+
 pub fn codex_state_path() -> Option<PathBuf> {
     let home = codex_home();
     let preferred = home.join("state_5.sqlite");

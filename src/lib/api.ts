@@ -77,6 +77,7 @@ export const api = {
   openSettings: (section?: SettingsSection) =>
     invoke<void>("open_settings", { section }),
   openSource: (source: string) => invoke<void>("open_source", { source }),
-  revealPath: (target: "app-data" | "codex-hooks" | "kimi-config") =>
-    invoke<void>("reveal_path", { target }),
+  revealPath: (
+    target: "app-data" | "codex-hooks" | "kimi-config" | "antigravity-hooks",
+  ) => invoke<void>("reveal_path", { target }),
 };

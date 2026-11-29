@@ -17,6 +17,7 @@ enum SourceArg {
     Codex,
     KimiCode,
     WorkBuddy,
+    Antigravity,
 }
 
 #[derive(Debug)]
@@ -46,10 +47,19 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "codex" => Some(SourceArg::Codex),
             "kimi-code" => Some(SourceArg::KimiCode),
             "workbuddy" => Some(SourceArg::WorkBuddy),
+            "antigravity" => Some(SourceArg::Antigravity),
             _ => None,
         })
         .unwrap_or(SourceArg::Codex);
 
+    let result = run_inner(source_arg, probe);
+    if source_arg == SourceArg::Antigravity {
+        println!("{{}}");
+    }
+    result
+}
+
+fn run_inner(source_arg: SourceArg, probe: bool) -> Result<(), Box<dyn std::error::Error>> {
     let mut input = String::new();
     std::io::stdin()
         .take(MAX_INPUT)
@@ -106,6 +116,10 @@ fn normalize_event(
     source_arg: SourceArg,
     now: i64,
 ) -> Option<NormalizedEvent> {
+    if source_arg == SourceArg::Antigravity {
+        return normalize_antigravity_event(payload, now);
+    }
+
     let event = string_field(payload, "hook_event_name")?;
     let session_id = string_field(payload, "session_id")?;
     if session_id.is_empty() {
@@ -167,6 +181,7 @@ fn normalize_event(
                 "explicit:workbuddy".to_string(),
             )
         }
+        SourceArg::Antigravity => unreachable!(),
     };
 
     let prompt = if event == "TurnStarted" || event == "UserPromptSubmit" {
@@ -187,6 +202,67 @@ fn normalize_event(
         client_type,
         evidence,
     })
+}
+
+fn normalize_antigravity_event(
+    payload: &serde_json::Value,
+    now: i64,
+) -> Option<NormalizedEvent> {
+    let event = string_field(payload, "hookEventName")?;
+    let session_id = string_field(payload, "conversationId")?;
+    if session_id.is_empty() {
+        return None;
+    }
+
+    if let Some(transcript_path) = string_field(payload, "transcriptPath") {
+        if !is_antigravity_desktop_path(&transcript_path) {
+            return None;
+        }
+    }
+
+    let canonical_event = match event.as_str() {
+        "PreInvocation" => "UserPromptSubmit",
+        "Stop" => match string_field(payload, "terminationReason").as_deref() {
+            Some("USER_CANCELED") => "Interrupt",
+            Some(
+                "ERROR"
+                | "MAX_INVOCATIONS"
+                | "MAX_FORCED_INVOCATIONS"
+                | "MAX_TOKEN_BUDGET_EXCEEDED"
+                | "TERMINAL_CUSTOM_HOOK",
+            ) => "StopFailure",
+            _ => "Stop",
+        },
+        _ => return None,
+    };
+
+    let turn_id = event_turn_id(payload, canonical_event, now);
+    let prompt = if canonical_event == "UserPromptSubmit" {
+        string_field(payload, "lastUserInput")
+            .map(|value| excerpt(&value))
+            .filter(|value| !value.is_empty())
+    } else {
+        None
+    };
+
+    Some(NormalizedEvent {
+        event: canonical_event.to_string(),
+        session_id,
+        turn_id,
+        source: "antigravity".to_string(),
+        prompt,
+        session_title: None,
+        cwd: string_field(payload, "cwd"),
+        client_type: Some("antigravity_desktop".to_string()),
+        evidence: "explicit:antigravity".to_string(),
+    })
+}
+
+fn is_antigravity_desktop_path(path: &str) -> bool {
+    !path.contains("/antigravity-ide/")
+        && !path.contains("/antigravity-cli/")
+        && !path.ends_with("/antigravity-ide")
+        && !path.ends_with("/antigravity-cli")
 }
 
 fn event_turn_id(payload: &serde_json::Value, event: &str, now: i64) -> String {
@@ -570,5 +646,89 @@ mod tests {
             100,
         )
         .is_none());
+    }
+
+    #[test]
+    fn antigravity_pre_invocation_and_stop_are_normalized() {
+        let start = normalize_event(
+            &json!({
+                "hookEventName": "PreInvocation",
+                "conversationId": "conv-1",
+                "invocationNum": 1,
+                "lastUserInput": "把反重力  加上\n并测试",
+                "transcriptPath": "/Users/test/.gemini/antigravity/brain/conv-1/transcript.jsonl",
+                "cwd": "/tmp/project"
+            }),
+            SourceArg::Antigravity,
+            100,
+        )
+        .unwrap();
+        assert_eq!(start.event, "UserPromptSubmit");
+        assert_eq!(start.source, "antigravity");
+        assert_eq!(start.session_id, "conv-1");
+        assert_eq!(start.prompt.as_deref(), Some("把反重力 加上 并测试"));
+        assert_eq!(start.client_type.as_deref(), Some("antigravity_desktop"));
+
+        let stop = normalize_event(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-1",
+                "terminationReason": "NO_TOOL_CALL",
+                "transcriptPath": "/Users/test/.gemini/antigravity/brain/conv-1/transcript.jsonl"
+            }),
+            SourceArg::Antigravity,
+            200,
+        )
+        .unwrap();
+        assert_eq!(stop.event, "Stop");
+        assert_eq!(stop.source, "antigravity");
+        assert!(stop.prompt.is_none());
+    }
+
+    #[test]
+    fn antigravity_cancel_and_error_stops_map_to_end_events() {
+        let canceled = normalize_event(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-1",
+                "terminationReason": "USER_CANCELED"
+            }),
+            SourceArg::Antigravity,
+            200,
+        )
+        .unwrap();
+        assert_eq!(canceled.event, "Interrupt");
+
+        let failed = normalize_event(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-1",
+                "terminationReason": "ERROR"
+            }),
+            SourceArg::Antigravity,
+            300,
+        )
+        .unwrap();
+        assert_eq!(failed.event, "StopFailure");
+    }
+
+    #[test]
+    fn antigravity_ide_and_cli_transcripts_are_ignored() {
+        for path in [
+            "/Users/test/.gemini/antigravity-ide/brain/c1/transcript.jsonl",
+            "/Users/test/.gemini/antigravity-cli/brain/c1/transcript.jsonl",
+        ] {
+            assert!(normalize_event(
+                &json!({
+                    "hookEventName": "Stop",
+                    "conversationId": "c1",
+                    "terminationReason": "NO_TOOL_CALL",
+                    "transcriptPath": path
+                }),
+                SourceArg::Antigravity,
+                200,
+            )
+            .is_none());
+        }
     }
 }

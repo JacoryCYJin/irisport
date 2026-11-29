@@ -1,5 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod antigravity;
+mod antigravity_state;
 mod codex;
 mod codex_state;
 mod commands;
@@ -87,7 +89,8 @@ fn setup(app: &mut tauri::App) -> Result<(), String> {
     codex::start(app.handle().clone(), store.clone());
     codex_state::start(app.handle().clone(), store.clone());
     workbuddy_state::start(app.handle().clone(), store.clone());
-    kimi_code_state::start(app.handle().clone(), store);
+    kimi_code_state::start(app.handle().clone(), store.clone());
+    antigravity_state::start(app.handle().clone(), store);
 
     Ok(())
 }

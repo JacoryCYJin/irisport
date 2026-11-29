@@ -128,7 +128,9 @@ async function install(source: SourceStatus) {
         ? "ChatGPT 配置已写入。如出现提示，请重新信任 Irisport hooks，然后发送一次任务。"
         : source.source === "workbuddy"
           ? "WorkBuddy 配置已写入。请开始一个新会话，并发送一次任务验证 hooks。"
-          : "Kimi Code 配置已写入。请开始一个新会话，让 hooks 生效。",
+          : source.source === "antigravity"
+            ? "Antigravity 配置已写入。请开始一个新会话，并发送一次任务验证 hooks。"
+            : "Kimi Code 配置已写入。请开始一个新会话，让 hooks 生效。",
     );
   } catch (error) {
     setMessage(`连接失败：${String(error)}`, "error");
@@ -158,7 +160,9 @@ async function openSource(source: SourceStatus) {
   }
 }
 
-async function reveal(target: "app-data" | "codex-hooks" | "kimi-config") {
+async function reveal(
+  target: "app-data" | "codex-hooks" | "kimi-config" | "antigravity-hooks",
+) {
   try {
     await api.revealPath(target);
   } catch (error) {
@@ -298,7 +302,7 @@ onUnmounted(() => {
         <div class="settings-list">
           <ToggleRow
             label="完成时显示系统通知"
-            description="使用 macOS 通知中心接收 ChatGPT、Kimi Code 和 WorkBuddy 的新结果。"
+            description="使用 macOS 通知中心接收 ChatGPT、Kimi Code、WorkBuddy 和 Antigravity 的新结果。"
             :model-value="preferences.notifications_enabled"
             @change="setNotifications"
           />
@@ -462,6 +466,10 @@ onUnmounted(() => {
           <div class="data-row">
             <div><span class="item-title">Kimi Code 配置</span><span class="item-sub">保留其他配置、注释与 hooks</span></div>
             <button class="button secondary" @click="reveal('kimi-config')">在 Finder 中显示</button>
+          </div>
+          <div class="data-row">
+            <div><span class="item-title">Antigravity hooks</span><span class="item-sub">仅管理 irisport 命名规则，保留其他 hooks</span></div>
+            <button class="button secondary" @click="reveal('antigravity-hooks')">在 Finder 中显示</button>
           </div>
         </div>
         <div class="privacy-note">
