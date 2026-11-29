@@ -1,3 +1,4 @@
+use crate::antigravity;
 use crate::hooks_config;
 use crate::kimi_code;
 use crate::panel;
@@ -114,6 +115,7 @@ pub fn install_source(
         SourceKind::Codex => hooks_config::install(&command)?,
         SourceKind::KimiCode => kimi_code::install(&command)?,
         SourceKind::WorkBuddy => workbuddy::install(&command)?,
+        SourceKind::Antigravity => antigravity::install(&command)?,
         _ => return Err("该来源不支持自动连接".to_string()),
     }
     store.meta_set(
@@ -139,6 +141,9 @@ pub fn uninstall_source(
         }
         SourceKind::WorkBuddy => {
             workbuddy::uninstall()?;
+        }
+        SourceKind::Antigravity => {
+            antigravity::uninstall()?;
         }
         _ => return Err("该来源不支持断开连接".to_string()),
     }
@@ -223,6 +228,9 @@ pub fn open_source(source: String) -> Result<(), String> {
         SourceKind::WorkBuddy => Command::new("/usr/bin/open")
             .args(["-a", "WorkBuddy"])
             .status(),
+        SourceKind::Antigravity => Command::new("/usr/bin/open")
+            .args(["-a", "Antigravity"])
+            .status(),
         _ => return Err("该来源没有可打开的应用".to_string()),
     };
     result
@@ -242,6 +250,7 @@ pub fn reveal_path(target: String) -> Result<(), String> {
         "app-data" => paths::support_dir(),
         "codex-hooks" => hooks_config::hooks_path(),
         "kimi-config" => kimi_code::config_path(),
+        "antigravity-hooks" => antigravity::config_path(),
         _ => return Err("未知路径".to_string()),
     };
     let mut command = Command::new("/usr/bin/open");
@@ -262,7 +271,12 @@ pub fn refresh_hook_binary(app: &AppHandle) -> Result<(), String> {
     let codex_entries = hooks_config::configured()?.1;
     let kimi_entries = kimi_code::configured()?.1;
     let workbuddy_entries = workbuddy::configured()?.1;
-    if codex_entries == 0 && kimi_entries == 0 && workbuddy_entries == 0 {
+    let antigravity_entries = antigravity::configured()?.1;
+    if codex_entries == 0
+        && kimi_entries == 0
+        && workbuddy_entries == 0
+        && antigravity_entries == 0
+    {
         return Ok(());
     }
     copy_hook_binary(app)
@@ -339,6 +353,7 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             SourceKind::Codex => hooks_config::configured(),
             SourceKind::KimiCode => kimi_code::configured(),
             SourceKind::WorkBuddy => workbuddy::configured(),
+            SourceKind::Antigravity => antigravity::configured(),
             _ => Ok((false, 0)),
         } {
             Ok(result) => result,
@@ -355,6 +370,7 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
                 SourceKind::Codex => hooks_config::uses_current_wrapper(),
                 SourceKind::KimiCode => kimi_code::uses_current_wrapper(),
                 SourceKind::WorkBuddy => workbuddy::uses_current_wrapper(),
+                SourceKind::Antigravity => antigravity::uses_current_wrapper(),
                 _ => Ok(true),
             } {
                 Ok(true) => {}
@@ -366,18 +382,21 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             SourceKind::Codex => hooks_config::expected_entries(),
             SourceKind::KimiCode => kimi_code::expected_entries(),
             SourceKind::WorkBuddy => workbuddy::expected_entries(),
+            SourceKind::Antigravity => antigravity::expected_entries(),
             _ => 0,
         };
         let installed = match kind {
             SourceKind::Codex => Path::new("/Applications/ChatGPT.app").exists(),
             SourceKind::KimiCode => Path::new("/Applications/Kimi Code.app").exists(),
             SourceKind::WorkBuddy => Path::new("/Applications/WorkBuddy.app").exists(),
+            SourceKind::Antigravity => Path::new("/Applications/Antigravity.app").exists(),
             _ => false,
         };
         let config_path = match kind {
             SourceKind::Codex => hooks_config::hooks_path(),
             SourceKind::KimiCode => kimi_code::config_path(),
             SourceKind::WorkBuddy => workbuddy::config_path(),
+            SourceKind::Antigravity => antigravity::config_path(),
             _ => PathBuf::new(),
         };
         let last_event_at = store

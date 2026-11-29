@@ -194,6 +194,11 @@ fn handle_event(store: &Store, event: &HookEvent) -> bool {
         let _ = store.increment_rejected(&event.source);
         return false;
     }
+    if sources::kind(&event.source) == sources::SourceKind::Antigravity
+        && crate::antigravity_state::is_child_conversation(&event.session_id)
+    {
+        return false;
+    }
     let processed_at = now_ms();
     match store.apply(event) {
         Ok(true) => {

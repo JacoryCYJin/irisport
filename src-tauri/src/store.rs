@@ -166,7 +166,11 @@ impl Store {
                        prompt_excerpt = COALESCE(excluded.prompt_excerpt, sessions.prompt_excerpt),
                        cwd = COALESCE(excluded.cwd, sessions.cwd),
                        client_type = COALESCE(excluded.client_type, sessions.client_type),
-                       last_prompt_at = excluded.last_prompt_at,
+                       last_prompt_at = CASE
+                         WHEN sessions.source = 'antigravity' AND sessions.state = 'running'
+                           THEN COALESCE(sessions.last_prompt_at, excluded.last_prompt_at)
+                         ELSE excluded.last_prompt_at
+                       END,
                        state = 'running',
                        active_turn_id = excluded.active_turn_id,
                        updated_at = excluded.updated_at",
@@ -218,7 +222,7 @@ impl Store {
                      WHERE sessions.state = 'running'
                        AND (sessions.active_turn_id IS NULL
                             OR sessions.active_turn_id = excluded.active_turn_id
-                            OR sessions.source IN ('kimi-code', 'workbuddy'))",
+                            OR sessions.source IN ('kimi-code', 'workbuddy', 'antigravity'))",
                     params![
                         source,
                         event.session_id,
@@ -264,7 +268,7 @@ impl Store {
                      WHERE sessions.state = 'running'
                        AND (sessions.active_turn_id IS NULL
                             OR sessions.active_turn_id = excluded.active_turn_id
-                            OR sessions.source = 'kimi-code')",
+                            OR sessions.source IN ('kimi-code', 'antigravity'))",
                     params![
                         source,
                         event.session_id,
@@ -456,6 +460,57 @@ impl Store {
             .map_err(|error| error.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())
+    }
+
+    pub fn antigravity_sync_sessions(&self) -> StoreResult<Vec<(String, bool, i64)>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT session_id, state, COALESCE(last_result_at, updated_at) FROM sessions
+                 WHERE source = 'antigravity' AND (state = 'running' OR unread = 1)",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)? == "running",
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn remove_sessions(&self, sessions: &[(String, String)]) -> StoreResult<usize> {
+        if sessions.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let mut removed = 0;
+        for (source, session_id) in sessions {
+            let source = sources::canonical(source);
+            tx.execute(
+                "DELETE FROM events WHERE source = ?1 AND session_id = ?2",
+                params![source, session_id],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM handled_turns WHERE source = ?1 AND session_id = ?2",
+                params![source, session_id],
+            )
+            .map_err(|error| error.to_string())?;
+            removed += tx
+                .execute(
+                    "DELETE FROM sessions WHERE source = ?1 AND session_id = ?2",
+                    params![source, session_id],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(removed)
     }
 
     fn session_view_any(&self, source: &str, session_id: &str) -> StoreResult<Option<SessionView>> {
@@ -1694,5 +1749,50 @@ mod tests {
             store.source_meta_get("kimi-code", "last_event_at").unwrap(),
             Some("400".to_string())
         );
+    }
+
+    #[test]
+    fn antigravity_repeated_pre_invocation_preserves_start_time_and_allows_stop() {
+        let store = store();
+        store
+            .apply(&source_event("antigravity", "UserPromptSubmit", "c1", "p1", 100))
+            .unwrap();
+        store
+            .apply(&source_event("antigravity", "UserPromptSubmit", "c1", "p2", 250))
+            .unwrap();
+
+        let running = store.list_sessions().unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].last_prompt_at, Some(100));
+        assert_eq!(running[0].state, "running");
+
+        store
+            .apply(&source_event("antigravity", "Stop", "c1", "s1", 500))
+            .unwrap();
+        let done = store.list_sessions().unwrap();
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].state, "completed");
+        assert_eq!(done[0].last_prompt_at, Some(100));
+        assert_eq!(done[0].last_result_at, Some(500));
+        assert!(done[0].unread);
+        assert_eq!(
+            store.antigravity_sync_sessions().unwrap(),
+            vec![("c1".to_string(), false, 500)]
+        );
+
+        // Next turn resets last_prompt_at
+        store
+            .apply(&source_event("antigravity", "UserPromptSubmit", "c1", "p3", 800))
+            .unwrap();
+        let next = store.list_sessions().unwrap();
+        assert_eq!(next[0].last_prompt_at, Some(800));
+        assert_eq!(next[0].state, "running");
+
+        // Interrupt ends running turn without requiring turn_id equality
+        store
+            .apply(&source_event("antigravity", "Interrupt", "c1", "i1", 900))
+            .unwrap();
+        let after_interrupt = store.list_sessions().unwrap();
+        assert_eq!(after_interrupt[0].state, "interrupted");
     }
 }

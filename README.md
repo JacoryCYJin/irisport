@@ -1,6 +1,6 @@
 # Irisport
 
-macOS 菜单栏 AI 结果收件箱：统一接收 Codex、Kimi Code 与 WorkBuddy 的完成结果，集中查看并回到原任务。
+macOS 菜单栏 AI 结果收件箱：统一接收 Codex、Kimi Code、WorkBuddy 与 Antigravity 的完成结果，集中查看并回到原任务。
 
 `Iris` 来自希腊神话中的传信者伊里斯，`port` 是接收消息和回到原会话的入口。圆环与消息点图标也对应这一含义。
 
@@ -28,6 +28,7 @@ Irisport 核心只处理提醒生命周期；来源差异集中在 `src-tauri/sr
 - **Codex**：状态与完成来自官方 hooks，`PreModelRequest` / `PostModelRequest` 补足模型失败状态，已读来自 Codex 已读回执，回跳使用 `codex://threads/<id>`；hooks 定义更新后可能需要在 Codex 中重新信任。
 - **Kimi Code**：使用官方 `TurnStarted`、`Stop`、`StopFailure`、`Interrupt` 与 `Notification/task.completed` hooks，支持 CLI 和桌面端共用会话；额外只读会话 `state.json` 中的真实 `cancelled` 状态，补偿遗漏的终止 Hook；不提供原会话回跳，已读只读桌面端 Local Storage 中 `kimi-web.unread` 的布尔状态及版本历史，以本轮开始时的序列号识别两次轮询之间发生的未读→已读转换。
 - **WorkBuddy**：使用 `~/.workbuddy/settings.json` 中的 `UserPromptSubmit` 与 `Stop` hooks，支持任务开始、完成和计时；额外只读 `workbuddy.db` 中明确的 `completed` 状态补偿遗漏的 Stop，其他状态不猜测；不提供原会话回跳，已读只读对应会话的 `unread` 状态。
+- **Antigravity**：使用 `~/.gemini/config/hooks.json` 中的 `PreInvocation` 与 `Stop` hooks，仅接收 Antigravity 桌面端会话的任务开始、完成、取消与失败状态；不提供原会话回跳，已读只读 `~/.gemini/antigravity/annotations/<id>.pbtxt` 的 `last_user_view_time`。
 - **Command Code**：官方 Stop hook 的完成事件已验证；已读和桌面会话回跳尚未解决，暂不启用提醒。
 - **ChatGPT 网页**：未找到允许且可信的完成/已读信号，保持待定。
 
@@ -36,6 +37,7 @@ Irisport 核心只处理提醒生命周期；来源差异集中在 `src-tauri/sr
 - Codex 配置：`~/.codex/hooks.json`。
 - Kimi Code 配置：`~/.kimi-code/config.toml`，遵循 `KIMI_CODE_HOME`。
 - WorkBuddy 配置：`~/.workbuddy/settings.json`，遵循 `WORKBUDDY_HOME`。
+- Antigravity 配置：`~/.gemini/config/hooks.json`，遵循 `ANTIGRAVITY_CONFIG_HOME` 与 `ANTIGRAVITY_HOME`。
 - 安装前备份已有配置；Kimi Code 使用保留格式和注释的 TOML 编辑。
 - 只添加或移除包含 Irisport 标识的 hooks，不修改其他来源规则。
 
