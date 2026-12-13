@@ -1,8 +1,11 @@
 use crate::antigravity;
+use crate::claude;
 use crate::hooks_config;
 use crate::kimi_code;
 use crate::panel;
 use crate::paths;
+use crate::qoder;
+use crate::quota;
 use crate::sources::{self, ReadSignal, SourceKind};
 use crate::store::{SessionView, Store};
 use crate::tray;
@@ -20,6 +23,8 @@ pub struct SourceStatusView {
     source: String,
     label: String,
     description: String,
+    brand_color: String,
+    enabled: bool,
     installed: bool,
     configured: bool,
     update_available: bool,
@@ -49,6 +54,7 @@ pub struct PreferencesView {
     notifications_enabled: bool,
     notification_sound: bool,
     show_excerpt_in_notification: bool,
+    theme: String,
 }
 
 #[derive(Serialize)]
@@ -100,6 +106,23 @@ pub fn open_session(
 }
 
 #[tauri::command]
+pub fn dismiss_session(
+    app: AppHandle,
+    store: State<Store>,
+    source: String,
+    session_id: String,
+) -> Result<bool, String> {
+    let dismissed = store.dismiss_session(&source, &session_id)?;
+    if dismissed {
+        if let Ok(count) = store.count_unread() {
+            tray::set_count(&app, count);
+        }
+        let _ = app.emit("sessions-updated", ());
+    }
+    Ok(dismissed)
+}
+
+#[tauri::command]
 pub fn install_source(
     app: AppHandle,
     store: State<Store>,
@@ -116,7 +139,15 @@ pub fn install_source(
         SourceKind::KimiCode => kimi_code::install(&command)?,
         SourceKind::WorkBuddy => workbuddy::install(&command)?,
         SourceKind::Antigravity => antigravity::install(&command)?,
+        SourceKind::Qoder => qoder::install(&command)?,
+        SourceKind::Claude => claude::install(&command)?,
         _ => return Err("该来源不支持自动连接".to_string()),
+    }
+    if let Some(mut list) = store.enabled_sources()? {
+        if !list.iter().any(|item| sources::canonical(item) == source) {
+            list.push(source.to_string());
+            store.set_enabled_sources(&list)?;
+        }
     }
     store.meta_set(
         &format!("hooks_installed_at:{source}"),
@@ -145,6 +176,12 @@ pub fn uninstall_source(
         SourceKind::Antigravity => {
             antigravity::uninstall()?;
         }
+        SourceKind::Qoder => {
+            qoder::uninstall()?;
+        }
+        SourceKind::Claude => {
+            claude::uninstall()?;
+        }
         _ => return Err("该来源不支持断开连接".to_string()),
     }
     let _ = app.emit("source-status-updated", ());
@@ -152,8 +189,103 @@ pub fn uninstall_source(
 }
 
 #[tauri::command]
+pub fn enable_source(
+    app: AppHandle,
+    store: State<Store>,
+    source: String,
+) -> Result<AppStatusView, String> {
+    let source = sources::canonical(&source);
+    if !sources::accepts_events(source) {
+        return Err("该来源不支持启用".to_string());
+    }
+    let mut list = match store.enabled_sources()? {
+        Some(existing) => existing,
+        None => current_configured_sources(),
+    };
+    if !list.iter().any(|item| sources::canonical(item) == source) {
+        list.push(source.to_string());
+        store.set_enabled_sources(&list)?;
+    }
+    let _ = app.emit("source-status-updated", ());
+    app_status(store)
+}
+
+#[tauri::command]
+pub fn disable_source(
+    app: AppHandle,
+    store: State<Store>,
+    source: String,
+) -> Result<AppStatusView, String> {
+    let source = sources::canonical(&source);
+    match sources::kind(source) {
+        SourceKind::Codex => {
+            let _ = hooks_config::uninstall();
+        }
+        SourceKind::KimiCode => {
+            let _ = kimi_code::uninstall();
+        }
+        SourceKind::WorkBuddy => {
+            let _ = workbuddy::uninstall();
+        }
+        SourceKind::Antigravity => {
+            let _ = antigravity::uninstall();
+        }
+        SourceKind::Qoder => {
+            let _ = qoder::uninstall();
+        }
+        SourceKind::Claude => {
+            let _ = claude::uninstall();
+        }
+        _ => return Err("该来源不支持移除".to_string()),
+    }
+    let mut list = match store.enabled_sources()? {
+        Some(existing) => existing,
+        None => current_configured_sources(),
+    };
+    list.retain(|item| sources::canonical(item) != source);
+    store.set_enabled_sources(&list)?;
+    let _ = app.emit("source-status-updated", ());
+    app_status(store)
+}
+
+#[tauri::command]
+pub fn list_quotas(app: AppHandle, store: State<Store>) -> Result<Vec<quota::QuotaItem>, String> {
+    Ok(quota::list_quotas(Some(&app), &store))
+}
+
+#[tauri::command]
 pub fn app_status(store: State<Store>) -> Result<AppStatusView, String> {
     build_status(&store)
+}
+
+pub fn saved_theme(store: &Store) -> String {
+    match store
+        .meta_get("theme")
+        .ok()
+        .flatten()
+        .as_deref()
+    {
+        Some("light") => "light".to_string(),
+        Some("dark") => "dark".to_string(),
+        _ => "system".to_string(),
+    }
+}
+
+pub fn parse_theme(value: &str) -> Option<tauri::Theme> {
+    match value {
+        "dark" => Some(tauri::Theme::Dark),
+        "light" => Some(tauri::Theme::Light),
+        _ => None,
+    }
+}
+
+pub fn apply_theme(app: &AppHandle, theme: &str) {
+    let resolved = parse_theme(theme);
+    for label in ["panel", "settings"] {
+        if let Some(window) = app.get_webview_window(label) {
+            let _ = window.set_theme(resolved);
+        }
+    }
 }
 
 #[tauri::command]
@@ -163,7 +295,19 @@ pub fn preferences(store: State<Store>) -> PreferencesView {
         notifications_enabled: store.preference_bool("notifications_enabled", false),
         notification_sound: store.preference_bool("notification_sound", false),
         show_excerpt_in_notification: store.preference_bool("show_excerpt_in_notification", true),
+        theme: saved_theme(&store),
     }
+}
+
+#[tauri::command]
+pub fn set_theme(app: AppHandle, store: State<Store>, theme: String) -> Result<(), String> {
+    if !matches!(theme.as_str(), "system" | "light" | "dark") {
+        return Err("未知外观主题".to_string());
+    }
+    store.meta_set("theme", &theme)?;
+    apply_theme(&app, &theme);
+    let _ = app.emit("preferences-updated", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -205,9 +349,9 @@ pub fn set_panel_height(app: AppHandle, height: f64) -> Result<(), String> {
     let Some(window) = app.get_webview_window("panel") else {
         return Ok(());
     };
-    let height = height.clamp(120.0, 520.0);
+    let height = height.clamp(96.0, 520.0);
     window
-        .set_size(tauri::LogicalSize::new(380.0, height))
+        .set_size(tauri::LogicalSize::new(268.0, height))
         .map_err(|error| error.to_string())
 }
 
@@ -231,6 +375,19 @@ pub fn open_source(source: String) -> Result<(), String> {
         SourceKind::Antigravity => Command::new("/usr/bin/open")
             .args(["-a", "Antigravity"])
             .status(),
+        SourceKind::Qoder => {
+            let app_name = if Path::new("/Applications/Qoder CN.app").exists() {
+                "Qoder CN"
+            } else {
+                "Qoder"
+            };
+            Command::new("/usr/bin/open")
+                .args(["-a", app_name])
+                .status()
+        }
+        SourceKind::Claude => Command::new("/usr/bin/open")
+            .args(["-a", "Claude"])
+            .status(),
         _ => return Err("该来源没有可打开的应用".to_string()),
     };
     result
@@ -250,7 +407,10 @@ pub fn reveal_path(target: String) -> Result<(), String> {
         "app-data" => paths::support_dir(),
         "codex-hooks" => hooks_config::hooks_path(),
         "kimi-config" => kimi_code::config_path(),
+        "workbuddy-hooks" => workbuddy::config_path(),
         "antigravity-hooks" => antigravity::config_path(),
+        "qoder-hooks" => qoder::config_path(),
+        "claude-hooks" => claude::config_path(),
         _ => return Err("未知路径".to_string()),
     };
     let mut command = Command::new("/usr/bin/open");
@@ -272,10 +432,14 @@ pub fn refresh_hook_binary(app: &AppHandle) -> Result<(), String> {
     let kimi_entries = kimi_code::configured()?.1;
     let workbuddy_entries = workbuddy::configured()?.1;
     let antigravity_entries = antigravity::configured()?.1;
+    let qoder_entries = qoder::configured()?.1;
+    let claude_entries = claude::configured()?.1;
     if codex_entries == 0
         && kimi_entries == 0
         && workbuddy_entries == 0
         && antigravity_entries == 0
+        && qoder_entries == 0
+        && claude_entries == 0
     {
         return Ok(());
     }
@@ -284,7 +448,7 @@ pub fn refresh_hook_binary(app: &AppHandle) -> Result<(), String> {
 
 pub fn show_settings(app: &AppHandle, section: Option<String>) -> Result<(), String> {
     let section = match section.as_deref() {
-        Some("general" | "notifications" | "sources" | "data") => section,
+        Some("general" | "notifications" | "sources") => section,
         _ => None,
     };
     if let Some(window) = app.get_webview_window("settings") {
@@ -301,9 +465,11 @@ pub fn show_settings(app: &AppHandle, section: Option<String>) -> Result<(), Str
     let query = section
         .map(|section| format!("index.html?view=settings&section={section}"))
         .unwrap_or_else(|| "index.html?view=settings".to_string());
+    let theme = saved_theme(&app.state::<Store>());
     let window =
         tauri::WebviewWindowBuilder::new(app, "settings", tauri::WebviewUrl::App(query.into()))
             .title("设置")
+            .theme(parse_theme(&theme))
             .inner_size(680.0, 560.0)
             .min_inner_size(600.0, 480.0)
             .resizable(true)
@@ -342,10 +508,28 @@ fn copy_hook_binary(app: &AppHandle) -> Result<(), String> {
     Ok(())
 }
 
+fn current_configured_sources() -> Vec<String> {
+    sources::ALL
+        .iter()
+        .copied()
+        .filter(|source| match sources::kind(source) {
+            SourceKind::Codex => hooks_config::configured().map(|(ok, _)| ok).unwrap_or(false),
+            SourceKind::KimiCode => kimi_code::configured().map(|(ok, _)| ok).unwrap_or(false),
+            SourceKind::WorkBuddy => workbuddy::configured().map(|(ok, _)| ok).unwrap_or(false),
+            SourceKind::Antigravity => antigravity::configured().map(|(ok, _)| ok).unwrap_or(false),
+            SourceKind::Qoder => qoder::configured().map(|(ok, _)| ok).unwrap_or(false),
+            SourceKind::Claude => claude::configured().map(|(ok, _)| ok).unwrap_or(false),
+            _ => false,
+        })
+        .map(ToString::to_string)
+        .collect()
+}
+
 fn build_status(store: &Store) -> Result<AppStatusView, String> {
     let mut source_statuses = Vec::new();
     let runtime_ready = hook_runtime_ready();
     let checked_at = now_ms();
+    let explicit_enabled = store.enabled_sources()?;
     for source in sources::ALL {
         let kind = sources::kind(source);
         let mut issue = None;
@@ -354,6 +538,8 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             SourceKind::KimiCode => kimi_code::configured(),
             SourceKind::WorkBuddy => workbuddy::configured(),
             SourceKind::Antigravity => antigravity::configured(),
+            SourceKind::Qoder => qoder::configured(),
+            SourceKind::Claude => claude::configured(),
             _ => Ok((false, 0)),
         } {
             Ok(result) => result,
@@ -371,6 +557,8 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
                 SourceKind::KimiCode => kimi_code::uses_current_wrapper(),
                 SourceKind::WorkBuddy => workbuddy::uses_current_wrapper(),
                 SourceKind::Antigravity => antigravity::uses_current_wrapper(),
+                SourceKind::Qoder => qoder::uses_current_wrapper(),
+                SourceKind::Claude => claude::uses_current_wrapper(),
                 _ => Ok(true),
             } {
                 Ok(true) => {}
@@ -383,6 +571,8 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             SourceKind::KimiCode => kimi_code::expected_entries(),
             SourceKind::WorkBuddy => workbuddy::expected_entries(),
             SourceKind::Antigravity => antigravity::expected_entries(),
+            SourceKind::Qoder => qoder::expected_entries(),
+            SourceKind::Claude => claude::expected_entries(),
             _ => 0,
         };
         let installed = match kind {
@@ -390,6 +580,13 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             SourceKind::KimiCode => Path::new("/Applications/Kimi Code.app").exists(),
             SourceKind::WorkBuddy => Path::new("/Applications/WorkBuddy.app").exists(),
             SourceKind::Antigravity => Path::new("/Applications/Antigravity.app").exists(),
+            SourceKind::Qoder => {
+                Path::new("/Applications/Qoder CN.app").exists()
+                    || Path::new("/Applications/Qoder.app").exists()
+            }
+            SourceKind::Claude => {
+                Path::new("/Applications/Claude.app").exists() || paths::claude_home().is_dir()
+            }
             _ => false,
         };
         let config_path = match kind {
@@ -397,7 +594,13 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             SourceKind::KimiCode => kimi_code::config_path(),
             SourceKind::WorkBuddy => workbuddy::config_path(),
             SourceKind::Antigravity => antigravity::config_path(),
+            SourceKind::Qoder => qoder::config_path(),
+            SourceKind::Claude => claude::config_path(),
             _ => PathBuf::new(),
+        };
+        let enabled = match &explicit_enabled {
+            Some(list) => list.iter().any(|item| sources::canonical(item) == source),
+            None => configured,
         };
         let last_event_at = store
             .source_meta_get(source, "last_event_at")?
@@ -418,6 +621,8 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             source: source.to_string(),
             label: sources::label(source).to_string(),
             description: sources::description(source).to_string(),
+            brand_color: sources::brand_color(source).to_string(),
+            enabled,
             installed,
             configured,
             update_available: configured && entries < expected_entries,

@@ -2,6 +2,7 @@
 
 mod antigravity;
 mod antigravity_state;
+mod claude;
 mod codex;
 mod codex_state;
 mod commands;
@@ -11,6 +12,10 @@ mod kimi_code_state;
 mod migration;
 mod panel;
 mod paths;
+mod process_watchdog;
+mod qoder;
+mod qoder_state;
+mod quota;
 mod sources;
 mod store;
 mod tray;
@@ -42,11 +47,16 @@ fn main() {
         .invoke_handler(tauri::generate_handler![
             commands::list_sessions,
             commands::open_session,
+            commands::dismiss_session,
             commands::install_source,
             commands::uninstall_source,
+            commands::enable_source,
+            commands::disable_source,
+            commands::list_quotas,
             commands::app_status,
             commands::preferences,
             commands::set_preference,
+            commands::set_theme,
             commands::hide_panel,
             commands::show_panel,
             commands::set_panel_height,
@@ -77,6 +87,7 @@ fn setup(app: &mut tauri::App) -> Result<(), String> {
     let count = store.count_unread().unwrap_or(0);
 
     if let Some(window) = app.get_webview_window("panel") {
+        let _ = window.set_theme(commands::parse_theme(&commands::saved_theme(&store)));
         #[cfg(target_os = "macos")]
         {
             use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};
@@ -90,7 +101,10 @@ fn setup(app: &mut tauri::App) -> Result<(), String> {
     codex_state::start(app.handle().clone(), store.clone());
     workbuddy_state::start(app.handle().clone(), store.clone());
     kimi_code_state::start(app.handle().clone(), store.clone());
-    antigravity_state::start(app.handle().clone(), store);
+    antigravity_state::start(app.handle().clone(), store.clone());
+    qoder_state::start(app.handle().clone(), store.clone());
+    process_watchdog::start(app.handle().clone(), store.clone());
+    quota::warm_background(app.handle().clone(), store);
 
     Ok(())
 }

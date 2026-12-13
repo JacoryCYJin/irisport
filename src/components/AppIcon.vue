@@ -13,7 +13,8 @@ export type IconName =
   | "codex"
   | "kimi-code"
   | "workbuddy"
-  | "info";
+  | "info"
+  | "plus";
 
 defineProps<{
   name: IconName;
@@ -82,6 +83,9 @@ defineProps<{
     <template v-else-if="name === 'info'">
       <circle cx="10" cy="10" r="7.2" />
       <path d="M10 9v5M10 5.8h.1" />
+    </template>
+    <template v-else-if="name === 'plus'">
+      <path d="M10 4.5v11M4.5 10h11" />
     </template>
   </svg>
 </template>

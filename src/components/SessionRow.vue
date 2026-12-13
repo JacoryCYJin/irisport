@@ -12,6 +12,7 @@ const props = defineProps<{
 
 const emit = defineEmits<{
   open: [session: SessionView];
+  dismiss: [session: SessionView];
 }>();
 
 const title = computed(() => {
@@ -36,36 +37,56 @@ const dotClass = computed(() => ({
   interrupted: props.session.state === "interrupted",
 }));
 
-const canOpen = computed(() => props.session.source === "codex");
+const canOpen = computed(() => props.session.supports_open);
 const actionLabel = computed(() =>
   props.session.pending ? "打开原对话，任务保持进行中" : "打开结果",
 );
 </script>
 
 <template>
-  <component
-    :is="canOpen ? 'button' : 'div'"
-    class="session"
-    :class="{ unread: session.unread, busy, pending: session.pending, static: !canOpen }"
-    :type="canOpen ? 'button' : undefined"
-    :disabled="canOpen ? busy : undefined"
-    :aria-label="canOpen ? `${actionLabel}：${session.source_label}，${title}，工作时间 ${workTime}` : undefined"
-    @click="canOpen && emit('open', session)"
-  >
-    <SourceIcon :source="session.source" />
-    <span class="session-main">
-      <span class="session-top">
-        <span class="source">
-          <span
-            v-if="session.unread || session.pending"
-            class="unread-dot"
-            :class="dotClass"
-          ></span>
-          {{ session.source_label }}
+  <div class="session-row">
+    <component
+      :is="canOpen ? 'button' : 'div'"
+      class="session"
+      :class="{ unread: session.unread, busy, pending: session.pending, static: !canOpen }"
+      :type="canOpen ? 'button' : undefined"
+      :disabled="canOpen ? busy : undefined"
+      :aria-label="canOpen ? `${actionLabel}：${session.source_label}，${title}，工作时间 ${workTime}` : undefined"
+      @click="canOpen && emit('open', session)"
+    >
+      <SourceIcon :source="session.source" />
+      <span class="session-main">
+        <span class="session-top">
+          <span class="source">
+            <span
+              v-if="session.unread || session.pending"
+              class="unread-dot"
+              :class="dotClass"
+            ></span>
+            {{ session.source_label }}
+          </span>
+          <span class="work-time">{{ workTime }}</span>
         </span>
-        <span class="work-time">{{ workTime }}</span>
+        <span class="session-title">{{ title }}</span>
       </span>
-      <span class="session-title">{{ title }}</span>
-    </span>
-  </component>
+    </component>
+    <button
+      v-if="session.can_dismiss"
+      class="session-dismiss"
+      type="button"
+      :disabled="busy"
+      aria-label="清除此条任务"
+      title="清除此条任务"
+      @click.stop="emit('dismiss', session)"
+    >
+      <svg viewBox="0 0 12 12" fill="none" aria-hidden="true">
+        <path
+          d="M3 3L9 9M9 3L3 9"
+          stroke="currentColor"
+          stroke-width="1.4"
+          stroke-linecap="round"
+        />
+      </svg>
+    </button>
+  </div>
 </template>

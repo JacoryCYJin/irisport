@@ -109,6 +109,54 @@ pub fn antigravity_hooks_path() -> PathBuf {
     antigravity_config_home().join("hooks.json")
 }
 
+pub fn qoder_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("QODER_HOME") {
+        return PathBuf::from(home);
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        let cn = home.join(".qoder-cn");
+        if cn.is_dir() || std::path::Path::new("/Applications/Qoder CN.app").exists() {
+            return cn;
+        }
+        return home.join(".qoder");
+    }
+    PathBuf::from(".qoder")
+}
+
+pub fn claude_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("CLAUDE_HOME") {
+        return PathBuf::from(home);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".claude"),
+        None => PathBuf::from(".claude"),
+    }
+}
+
+pub fn qoder_config_path() -> PathBuf {
+    qoder_home().join("settings.json")
+}
+
+pub fn qoder_app_db_path() -> PathBuf {
+    if let Some(home) = std::env::var_os("QODER_APP_HOME") {
+        return PathBuf::from(home).join("main.sqlite");
+    }
+    if let Some(home) = std::env::var_os("HOME") {
+        let base = PathBuf::from(home).join("Library/Application Support");
+        let cn = base.join("com.qodercn.app.stable/main.sqlite");
+        if cn.is_file() {
+            return cn;
+        }
+        let intl = base.join("Qoder/main.sqlite");
+        if intl.is_file() {
+            return intl;
+        }
+        return cn;
+    }
+    PathBuf::from("com.qodercn.app.stable/main.sqlite")
+}
+
 pub fn codex_state_path() -> Option<PathBuf> {
     let home = codex_home();
     let preferred = home.join("state_5.sqlite");

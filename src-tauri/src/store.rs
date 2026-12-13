@@ -13,7 +13,7 @@ const SEEN_LIMIT: i64 = 50;
 const HANDLED_RETENTION_MS: i64 = 7 * 24 * 60 * 60 * 1000;
 const HANDLED_LIMIT: i64 = 500;
 const MODEL_FAILURE_GRACE_MS: i64 = 5_000;
-const MODEL_FAILURE_PREFIX: &str = "model_failure_pending:codex:";
+const MODEL_FAILURE_PREFIX: &str = "model_failure_pending:";
 
 #[derive(Debug, Serialize, Deserialize, PartialEq, Eq)]
 struct PendingModelFailure {
@@ -39,7 +39,7 @@ pub struct HookEvent {
     pub client_type: Option<String>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
 pub struct SessionView {
     pub session_id: String,
     pub source: String,
@@ -51,6 +51,8 @@ pub struct SessionView {
     pub result_seq: i64,
     pub unread: bool,
     pub pending: bool,
+    pub supports_open: bool,
+    pub can_dismiss: bool,
     pub state: String,
     pub updated_at: i64,
 }
@@ -119,6 +121,9 @@ impl Store {
             _ => return Ok(false),
         };
         let source = sources::canonical(&event.source).to_string();
+        let caps = sources::capabilities(&source);
+        let allow_any_turn: i64 = i64::from(!caps.has_real_turn_id);
+        let preserve_running_start: i64 = i64::from(caps.preserve_start_on_running_prompt);
 
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|error| error.to_string())?;
@@ -167,11 +172,13 @@ impl Store {
                        cwd = COALESCE(excluded.cwd, sessions.cwd),
                        client_type = COALESCE(excluded.client_type, sessions.client_type),
                        last_prompt_at = CASE
-                         WHEN sessions.source = 'antigravity' AND sessions.state = 'running'
+                         WHEN ?9 = 1 AND sessions.state = 'running'
                            THEN COALESCE(sessions.last_prompt_at, excluded.last_prompt_at)
                          ELSE excluded.last_prompt_at
                        END,
                        state = 'running',
+                       unread = 0,
+                       opened_at = NULL,
                        active_turn_id = excluded.active_turn_id,
                        updated_at = excluded.updated_at",
                     params![
@@ -182,19 +189,18 @@ impl Store {
                         event.cwd,
                         event.client_type,
                         event.t,
-                        event.turn_id
+                        event.turn_id,
+                        preserve_running_start
                     ],
                 )
                 .map_err(|error| error.to_string())?;
-                if matches!(source.as_str(), sources::WORKBUDDY | sources::KIMI_CODE) {
+                if caps.defer_unread_until_external_observed {
                     tx.execute(
                         "UPDATE sessions SET unread = 0, opened_at = NULL
                          WHERE source = ?1 AND session_id = ?2 AND state = 'running'",
                         params![source, event.session_id],
                     )
                     .map_err(|error| error.to_string())?;
-                }
-                if source == sources::WORKBUDDY {
                     tx.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, '0')",
                         params![external_unread_key(&source, &event.session_id)],
@@ -222,7 +228,7 @@ impl Store {
                      WHERE sessions.state = 'running'
                        AND (sessions.active_turn_id IS NULL
                             OR sessions.active_turn_id = excluded.active_turn_id
-                            OR sessions.source IN ('kimi-code', 'workbuddy', 'antigravity'))",
+                            OR ?8 = 1)",
                     params![
                         source,
                         event.session_id,
@@ -230,20 +236,18 @@ impl Store {
                         event.cwd,
                         event.client_type,
                         event.t,
-                        event.turn_id
+                        event.turn_id,
+                        allow_any_turn
                     ],
                 )
                 .map_err(|error| error.to_string())?;
-                if matches!(source.as_str(), sources::WORKBUDDY | sources::KIMI_CODE) && changed > 0
-                {
+                if caps.defer_unread_until_external_observed && changed > 0 {
                     tx.execute(
                         "UPDATE sessions SET unread = 0, opened_at = NULL
                          WHERE source = ?1 AND session_id = ?2",
                         params![source, event.session_id],
                     )
                     .map_err(|error| error.to_string())?;
-                }
-                if source == sources::KIMI_CODE {
                     tx.execute(
                         "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, '0')",
                         params![external_unread_key(&source, &event.session_id)],
@@ -268,7 +272,7 @@ impl Store {
                      WHERE sessions.state = 'running'
                        AND (sessions.active_turn_id IS NULL
                             OR sessions.active_turn_id = excluded.active_turn_id
-                            OR sessions.source IN ('kimi-code', 'antigravity'))",
+                            OR ?9 = 1)",
                     params![
                         source,
                         event.session_id,
@@ -277,14 +281,17 @@ impl Store {
                         event.client_type,
                         state,
                         event.t,
-                        event.turn_id
+                        event.turn_id,
+                        allow_any_turn
                     ],
                 )
                 .map_err(|error| error.to_string())?;
             }
             "model_start" => {
-                if current_turn_id(&tx, &source, &event.session_id)? == Some(event.turn_id.clone())
-                {
+                let turn_matches = !caps.has_real_turn_id
+                    || current_turn_id(&tx, &source, &event.session_id)?
+                        == Some(event.turn_id.clone());
+                if turn_matches {
                     tx.execute(
                         "DELETE FROM meta WHERE key = ?1",
                         params![model_failure_key(&source, &event.session_id)],
@@ -309,10 +316,10 @@ impl Store {
                     )
                     .optional()
                     .map_err(|error| error.to_string())?;
-                if running.is_some()
-                    && current_turn_id(&tx, &source, &event.session_id)?
-                        == Some(event.turn_id.clone())
-                {
+                let turn_matches = !caps.has_real_turn_id
+                    || current_turn_id(&tx, &source, &event.session_id)?
+                        == Some(event.turn_id.clone());
+                if running.is_some() && turn_matches {
                     let pending = PendingModelFailure {
                         turn_id: event.turn_id.clone(),
                         failed_at: event.t,
@@ -385,7 +392,9 @@ impl Store {
                 let source: String = row.get(0)?;
                 let source_label = sources::label(&source).to_string();
                 Ok(SessionView {
-                    source: source.clone(),
+                    supports_open: sources::supports_open(&source),
+                    can_dismiss: true,
+                    source,
                     session_id: row.get(1)?,
                     source_label,
                     session_title: row.get(2)?,
@@ -408,7 +417,7 @@ impl Store {
     pub fn count_unread(&self) -> StoreResult<i64> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE unread = 1",
+            "SELECT COUNT(*) FROM sessions WHERE unread = 1 AND state != 'running'",
             [],
             |row| row.get(0),
         )
@@ -422,6 +431,50 @@ impl Store {
             .map_err(|error| error.to_string())?;
         let rows = statement
             .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn running_sessions(&self) -> StoreResult<Vec<(String, String, i64)>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT source, session_id, COALESCE(last_prompt_at, updated_at)
+                 FROM sessions
+                 WHERE state = 'running'",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn codex_running_sessions(&self) -> StoreResult<Vec<(String, String, i64)>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT session_id, active_turn_id, COALESCE(last_prompt_at, updated_at)
+                 FROM sessions
+                 WHERE source = 'codex' AND state = 'running' AND active_turn_id IS NOT NULL",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
             .map_err(|error| error.to_string())?;
         rows.collect::<Result<Vec<_>, _>>()
             .map_err(|error| error.to_string())
@@ -462,12 +515,37 @@ impl Store {
             .map_err(|error| error.to_string())
     }
 
-    pub fn antigravity_sync_sessions(&self) -> StoreResult<Vec<(String, bool, i64)>> {
+    pub fn antigravity_sync_sessions(&self) -> StoreResult<Vec<(String, bool, i64, i64)>> {
         let conn = self.lock()?;
         let mut statement = conn
             .prepare(
-                "SELECT session_id, state, COALESCE(last_result_at, updated_at) FROM sessions
+                "SELECT session_id, state, COALESCE(last_prompt_at, updated_at),
+                        COALESCE(last_result_at, updated_at)
+                 FROM sessions
                  WHERE source = 'antigravity' AND (state = 'running' OR unread = 1)",
+            )
+            .map_err(|error| error.to_string())?;
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)? == "running",
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                ))
+            })
+            .map_err(|error| error.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>()
+            .map_err(|error| error.to_string())
+    }
+
+    pub fn qoder_sync_sessions(&self) -> StoreResult<Vec<(String, bool, i64)>> {
+        let conn = self.lock()?;
+        let mut statement = conn
+            .prepare(
+                "SELECT session_id, state, COALESCE(last_prompt_at, updated_at)
+                 FROM sessions
+                 WHERE source = 'qoder' AND (state = 'running' OR opened_at IS NULL)",
             )
             .map_err(|error| error.to_string())?;
         let rows = statement
@@ -527,6 +605,8 @@ impl Store {
                 let state: String = row.get(8)?;
                 Ok(SessionView {
                     source_label: sources::label(&source).to_string(),
+                    supports_open: sources::supports_open(&source),
+                    can_dismiss: true,
                     source,
                     session_id: row.get(1)?,
                     session_title: row.get(2)?,
@@ -591,7 +671,8 @@ impl Store {
         ended_at: i64,
     ) -> StoreResult<Option<SessionView>> {
         let source = sources::canonical(source).to_string();
-        let unread = if source == sources::WORKBUDDY { 0 } else { 1 };
+        let defer_unread = sources::capabilities(&source).defer_unread_until_external_observed;
+        let unread = if defer_unread { 0 } else { 1 };
         let mut conn = self.lock()?;
         let tx = conn.transaction().map_err(|error| error.to_string())?;
         let updated = tx
@@ -604,7 +685,7 @@ impl Store {
                 params![ended_at, source, session_id, unread],
             )
             .map_err(|error| error.to_string())?;
-        if updated > 0 && source != sources::WORKBUDDY {
+        if updated > 0 && defer_unread {
             tx.execute(
                 "INSERT OR REPLACE INTO meta(key, value) VALUES (?1, '0')",
                 params![external_unread_key(&source, session_id)],
@@ -657,6 +738,69 @@ impl Store {
     ) -> StoreResult<bool> {
         let sessions = vec![(source.to_string(), session_id.to_string())];
         Ok(self.mark_seen_sessions_inner(&sessions, true, Some(started_at))? == 1)
+    }
+
+    pub fn dismiss_session(&self, source: &str, session_id: &str) -> StoreResult<bool> {
+        let source = sources::canonical(source).to_string();
+        let row: Option<(String, i64)> = {
+            let conn = self.lock()?;
+            conn.query_row(
+                "SELECT state, unread FROM sessions WHERE source = ?1 AND session_id = ?2",
+                params![source, session_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(|error| error.to_string())?
+        };
+        let Some((state, unread)) = row else {
+            return Ok(false);
+        };
+
+        if state == "running" {
+            let now = now_ms();
+            let mut conn = self.lock()?;
+            let tx = conn.transaction().map_err(|error| error.to_string())?;
+            let updated = tx
+                .execute(
+                    "UPDATE sessions
+                     SET state = 'interrupted', unread = 0, opened_at = ?1,
+                         dismissed_at = ?1, updated_at = ?1
+                     WHERE source = ?2 AND session_id = ?3 AND state = 'running'",
+                    params![now, source, session_id],
+                )
+                .map_err(|error| error.to_string())?;
+            tx.execute(
+                "DELETE FROM meta WHERE key = ?1 OR key = ?2",
+                params![
+                    model_failure_key(&source, session_id),
+                    external_unread_key(&source, session_id)
+                ],
+            )
+            .map_err(|error| error.to_string())?;
+            tx.commit().map_err(|error| error.to_string())?;
+            return Ok(updated > 0);
+        }
+
+        if unread != 0 {
+            let updated = self.mark_seen_sessions(&[(source.clone(), session_id.to_string())])?;
+            if updated > 0 {
+                let now = now_ms();
+                let conn = self.lock()?;
+                conn.execute(
+                    "UPDATE sessions SET dismissed_at = ?1 WHERE source = ?2 AND session_id = ?3",
+                    params![now, source, session_id],
+                )
+                .map_err(|error| error.to_string())?;
+                conn.execute(
+                    "DELETE FROM meta WHERE key = ?1",
+                    params![external_unread_key(&source, session_id)],
+                )
+                .map_err(|error| error.to_string())?;
+                return Ok(true);
+            }
+        }
+
+        Ok(false)
     }
 
     fn mark_seen_sessions_inner(
@@ -786,9 +930,13 @@ impl Store {
             if now - pending.failed_at < MODEL_FAILURE_GRACE_MS {
                 continue;
             }
-            let Some(session_id) = key.strip_prefix(MODEL_FAILURE_PREFIX) else {
+            let Some(rest) = key.strip_prefix(MODEL_FAILURE_PREFIX) else {
                 continue;
             };
+            let Some((source, session_id)) = rest.split_once(':') else {
+                continue;
+            };
+            let has_real_turn_id = sources::capabilities(source).has_real_turn_id;
 
             let mut conn = self.lock()?;
             let tx = conn.transaction().map_err(|error| error.to_string())?;
@@ -800,10 +948,9 @@ impl Store {
                 )
                 .optional()
                 .map_err(|error| error.to_string())?;
-            if current.as_deref() != Some(raw.as_str())
-                || current_turn_id(&tx, sources::CODEX, session_id)?
-                    != Some(pending.turn_id.clone())
-            {
+            let turn_matches = !has_real_turn_id
+                || current_turn_id(&tx, source, session_id)? == Some(pending.turn_id.clone());
+            if current.as_deref() != Some(raw.as_str()) || !turn_matches {
                 tx.commit().map_err(|error| error.to_string())?;
                 continue;
             }
@@ -811,7 +958,7 @@ impl Store {
                 .execute(
                     "UPDATE sessions SET state = 'failed', updated_at = ?1
                      WHERE source = ?2 AND session_id = ?3 AND state = 'running'",
-                    params![pending.failed_at, sources::CODEX, session_id],
+                    params![pending.failed_at, source, session_id],
                 )
                 .map_err(|error| error.to_string())?;
             if updated > 0 {
@@ -825,17 +972,40 @@ impl Store {
     }
 
     pub fn repair_unobserved_external_unread(&self) -> StoreResult<usize> {
-        let conn = self.lock()?;
-        conn.execute(
-            "UPDATE sessions SET unread = 0, opened_at = NULL
-             WHERE source IN ('workbuddy', 'kimi-code') AND unread = 1 AND state != 'running'
-               AND COALESCE((
-                 SELECT value FROM meta
-                 WHERE key = 'external_unread_observed:' || sessions.source || ':' || sessions.session_id
-               ), '0') != '1'",
-            [],
-        )
-        .map_err(|error| error.to_string())
+        let mut conn = self.lock()?;
+        let tx = conn.transaction().map_err(|error| error.to_string())?;
+        let candidates = {
+            let mut statement = tx
+                .prepare(
+                    "SELECT source, session_id FROM sessions
+                     WHERE unread = 1 AND state != 'running'
+                       AND COALESCE((
+                         SELECT value FROM meta
+                         WHERE key = 'external_unread_observed:' || sessions.source || ':' || sessions.session_id
+                       ), '0') != '1'",
+                )
+                .map_err(|error| error.to_string())?;
+            let rows = statement
+                .query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?)))
+                .map_err(|error| error.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>()
+                .map_err(|error| error.to_string())?
+        };
+        let mut repaired = 0;
+        for (source, session_id) in candidates {
+            if !sources::capabilities(&source).defer_unread_until_external_observed {
+                continue;
+            }
+            repaired += tx
+                .execute(
+                    "UPDATE sessions SET unread = 0, opened_at = NULL
+                     WHERE source = ?1 AND session_id = ?2",
+                    params![source, session_id],
+                )
+                .map_err(|error| error.to_string())?;
+        }
+        tx.commit().map_err(|error| error.to_string())?;
+        Ok(repaired)
     }
 
     pub fn prune_seen(&self) -> StoreResult<usize> {
@@ -847,43 +1017,64 @@ impl Store {
         {
             let mut statement = tx
                 .prepare(
-                    "SELECT source, session_id FROM sessions
+                    "SELECT source, session_id, opened_at FROM sessions
                      WHERE unread = 0
                        AND last_result_at IS NOT NULL
                        AND COALESCE(last_prompt_at, 0) <= COALESCE(last_result_at, 0)
-                       AND (source NOT IN ('workbuddy', 'kimi-code') OR opened_at IS NOT NULL)
                        AND COALESCE(opened_at, 0) < ?1",
                 )
                 .map_err(|error| error.to_string())?;
             let rows = statement
                 .query_map(params![cutoff], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
                 })
                 .map_err(|error| error.to_string())?;
             for row in rows {
-                ids.insert(row.map_err(|error| error.to_string())?);
+                let (source, session_id, opened_at) = row.map_err(|error| error.to_string())?;
+                if sources::capabilities(&source).defer_unread_until_external_observed
+                    && opened_at.is_none()
+                {
+                    continue;
+                }
+                ids.insert((source, session_id));
             }
         }
 
         {
             let mut statement = tx
                 .prepare(
-                    "SELECT source, session_id FROM sessions
+                    "SELECT source, session_id, opened_at FROM sessions
                      WHERE unread = 0
                        AND last_result_at IS NOT NULL
                        AND COALESCE(last_prompt_at, 0) <= COALESCE(last_result_at, 0)
-                       AND (source NOT IN ('workbuddy', 'kimi-code') OR opened_at IS NOT NULL)
-                     ORDER BY COALESCE(opened_at, 0) DESC
-                     LIMIT -1 OFFSET ?1",
+                     ORDER BY COALESCE(opened_at, 0) DESC",
                 )
                 .map_err(|error| error.to_string())?;
             let rows = statement
-                .query_map(params![SEEN_LIMIT], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                .query_map([], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<i64>>(2)?,
+                    ))
                 })
                 .map_err(|error| error.to_string())?;
+            let mut seen_rank = 0i64;
             for row in rows {
-                ids.insert(row.map_err(|error| error.to_string())?);
+                let (source, session_id, opened_at) = row.map_err(|error| error.to_string())?;
+                if sources::capabilities(&source).defer_unread_until_external_observed
+                    && opened_at.is_none()
+                {
+                    continue;
+                }
+                if seen_rank >= SEEN_LIMIT {
+                    ids.insert((source, session_id));
+                }
+                seen_rank += 1;
             }
         }
 
@@ -1060,6 +1251,19 @@ impl Store {
         conn.execute("DELETE FROM meta WHERE key = ?1", params![key])
             .map_err(|error| error.to_string())?;
         Ok(())
+    }
+
+    pub fn enabled_sources(&self) -> StoreResult<Option<Vec<String>>> {
+        let Some(raw) = self.meta_get("enabled_sources")? else {
+            return Ok(None);
+        };
+        let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(Some(list))
+    }
+
+    pub fn set_enabled_sources(&self, sources: &[String]) -> StoreResult<()> {
+        let serialized = serde_json::to_string(sources).map_err(|error| error.to_string())?;
+        self.meta_set("enabled_sources", &serialized)
     }
 
     pub fn preference_bool(&self, key: &str, default: bool) -> bool {
@@ -1568,6 +1772,28 @@ mod tests {
     }
 
     #[test]
+    fn new_prompt_clears_previous_unread_and_keeps_tray_unlit() {
+        let store = store();
+        store
+            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
+            .unwrap();
+        store.apply(&event("Stop", "s1", "t1", 200)).unwrap();
+        assert_eq!(store.count_unread().unwrap(), 1);
+
+        store
+            .apply(&event("UserPromptSubmit", "s1", "t2", 300))
+            .unwrap();
+        let running = store.list_sessions().unwrap();
+        assert_eq!(running.len(), 1);
+        assert_eq!(running[0].state, "running");
+        assert!(!running[0].unread);
+        assert_eq!(store.count_unread().unwrap(), 0);
+
+        store.apply(&event("Stop", "s1", "t2", 400)).unwrap();
+        assert_eq!(store.count_unread().unwrap(), 1);
+    }
+
+    #[test]
     fn prune_keeps_unread_and_pending() {
         let store = store();
         store.apply(&event("Stop", "unread", "t1", 200)).unwrap();
@@ -1777,7 +2003,7 @@ mod tests {
         assert!(done[0].unread);
         assert_eq!(
             store.antigravity_sync_sessions().unwrap(),
-            vec![("c1".to_string(), false, 500)]
+            vec![("c1".to_string(), false, 100, 500)]
         );
 
         // Next turn resets last_prompt_at
@@ -1788,11 +2014,59 @@ mod tests {
         assert_eq!(next[0].last_prompt_at, Some(800));
         assert_eq!(next[0].state, "running");
 
-        // Interrupt ends running turn without requiring turn_id equality
+        // Interrupt ends running turn without leaving stale unread from the prior turn
         store
             .apply(&source_event("antigravity", "Interrupt", "c1", "i1", 900))
             .unwrap();
-        let after_interrupt = store.list_sessions().unwrap();
-        assert_eq!(after_interrupt[0].state, "interrupted");
+        assert!(store.list_sessions().unwrap().is_empty());
+        assert_eq!(store.count_unread().unwrap(), 0);
+        let stored_state: String = store
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT state FROM sessions WHERE source = 'antigravity' AND session_id = 'c1'",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert_eq!(stored_state, "interrupted");
+    }
+
+    #[test]
+    fn dismiss_session_clears_running_and_completed_unread_tasks() {
+        let store = store();
+        store
+            .apply(&source_event("antigravity", "UserPromptSubmit", "r1", "p1", 100))
+            .unwrap();
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+        assert!(store.dismiss_session("antigravity", "r1").unwrap());
+        assert!(store.list_sessions().unwrap().is_empty());
+        assert!(!store.dismiss_session("antigravity", "r1").unwrap());
+
+        store
+            .apply(&source_event("antigravity", "UserPromptSubmit", "c1", "p1", 200))
+            .unwrap();
+        store
+            .apply(&source_event("antigravity", "Stop", "c1", "s1", 300))
+            .unwrap();
+        assert_eq!(store.count_unread().unwrap(), 1);
+        assert!(store.dismiss_session("antigravity", "c1").unwrap());
+        assert_eq!(store.count_unread().unwrap(), 0);
+        assert!(store.list_sessions().unwrap().is_empty());
+        assert!(!store.apply(&source_event("antigravity", "Stop", "c1", "s1", 400)).unwrap());
+    }
+
+    #[test]
+    fn model_failure_finalizes_for_non_codex_sources() {
+        let store = store();
+        store
+            .apply(&source_event("kimi-code", "TurnStarted", "k1", "t1", 100))
+            .unwrap();
+        store
+            .apply(&source_event("kimi-code", "ModelRequestFailed", "k1", "t2", 200))
+            .unwrap();
+        assert_eq!(store.finalize_model_failures(5_199).unwrap(), 0);
+        assert_eq!(store.finalize_model_failures(5_200).unwrap(), 1);
+        assert!(store.list_sessions().unwrap().is_empty());
     }
 }

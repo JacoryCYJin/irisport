@@ -45,11 +45,15 @@ pub fn start(app: AppHandle, store: Store) {
                 .optional();
             if let Ok(Some((status, last_activity_at, external_unread))) = state {
                 if pending {
-                    if let Ok(Some(completed)) =
-                        apply_external_lifecycle(&store, &session_id, &status, last_activity_at)
-                    {
-                        changed = true;
-                        let _ = app.emit("task-completed", &completed);
+                    match apply_external_lifecycle(&store, &session_id, &status, last_activity_at) {
+                        Ok(ExternalLifecycleOutcome::Completed(completed)) => {
+                            changed = true;
+                            let _ = app.emit("task-completed", &completed);
+                        }
+                        Ok(ExternalLifecycleOutcome::Interrupted) => {
+                            changed = true;
+                        }
+                        Ok(ExternalLifecycleOutcome::None) | Err(_) => {}
                     }
                 }
                 changed |=
@@ -68,20 +72,40 @@ pub fn start(app: AppHandle, store: Store) {
     });
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalLifecycleOutcome {
+    None,
+    Completed(SessionView),
+    Interrupted,
+}
+
 fn apply_external_lifecycle(
     store: &Store,
     session_id: &str,
     status: &str,
     last_activity_at: i64,
-) -> StoreResult<Option<SessionView>> {
-    if status == "completed" {
-        return store.complete_running_session_from_external(
-            sources::WORKBUDDY,
-            session_id,
-            last_activity_at,
+) -> StoreResult<ExternalLifecycleOutcome> {
+    let normalized = status.trim().to_ascii_lowercase();
+    if normalized == "completed" {
+        return Ok(
+            match store.complete_running_session_from_external(
+                sources::WORKBUDDY,
+                session_id,
+                last_activity_at,
+            )? {
+                Some(view) => ExternalLifecycleOutcome::Completed(view),
+                None => ExternalLifecycleOutcome::None,
+            },
         );
     }
-    Ok(None)
+    if matches!(
+        normalized.as_str(),
+        "failed" | "error" | "cancelled" | "canceled" | "aborted" | "interrupted" | "paused"
+    ) && store.mark_interrupted_session(sources::WORKBUDDY, session_id, last_activity_at)?
+    {
+        return Ok(ExternalLifecycleOutcome::Interrupted);
+    }
+    Ok(ExternalLifecycleOutcome::None)
 }
 
 fn apply_external_unread(
@@ -136,15 +160,18 @@ mod tests {
     fn external_completed_state_finishes_a_running_task_once() {
         let (store, path) = store("external-completed");
         store.apply(&start("s1", "t1", 100)).unwrap();
-        let completed = apply_external_lifecycle(&store, "s1", "completed", 500)
-            .unwrap()
-            .unwrap();
+        let ExternalLifecycleOutcome::Completed(completed) =
+            apply_external_lifecycle(&store, "s1", "completed", 500).unwrap()
+        else {
+            panic!("expected completed outcome");
+        };
         assert_eq!(completed.state, "completed");
         assert_eq!(completed.result_seq, 1);
         assert_eq!(completed.last_result_at, Some(500));
-        assert!(apply_external_lifecycle(&store, "s1", "completed", 500)
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            apply_external_lifecycle(&store, "s1", "completed", 500).unwrap(),
+            ExternalLifecycleOutcome::None
+        );
         let _ = std::fs::remove_file(path);
     }
 
@@ -153,9 +180,10 @@ mod tests {
         let (store, path) = store("external-working");
         store.apply(&start("s1", "t1", 100)).unwrap();
         for status in ["active", "working"] {
-            assert!(apply_external_lifecycle(&store, "s1", status, 500)
-                .unwrap()
-                .is_none());
+            assert_eq!(
+                apply_external_lifecycle(&store, "s1", status, 500).unwrap(),
+                ExternalLifecycleOutcome::None
+            );
         }
         assert_eq!(store.list_sessions().unwrap()[0].state, "running");
         let _ = std::fs::remove_file(path);
@@ -165,11 +193,26 @@ mod tests {
     fn stale_external_completion_does_not_finish_a_newer_turn() {
         let (store, path) = store("external-stale");
         store.apply(&start("s1", "t1", 500)).unwrap();
-        assert!(apply_external_lifecycle(&store, "s1", "completed", 100)
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            apply_external_lifecycle(&store, "s1", "completed", 100).unwrap(),
+            ExternalLifecycleOutcome::None
+        );
         assert_eq!(store.list_sessions().unwrap()[0].state, "running");
         let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn failed_paused_and_cancelled_statuses_interrupt_running_tasks() {
+        for status in ["failed", "paused", "cancelled"] {
+            let (store, path) = store(&format!("external-{status}"));
+            store.apply(&start("s1", "t1", 100)).unwrap();
+            assert_eq!(
+                apply_external_lifecycle(&store, "s1", status, 500).unwrap(),
+                ExternalLifecycleOutcome::Interrupted
+            );
+            assert!(store.list_sessions().unwrap().is_empty());
+            let _ = std::fs::remove_file(path);
+        }
     }
 
     #[test]

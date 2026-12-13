@@ -75,7 +75,7 @@ fn position(window: &WebviewWindow, rect: tauri::Rect) {
 
     let window_size = window
         .outer_size()
-        .unwrap_or(tauri::PhysicalSize::new(380, 520));
+        .unwrap_or(tauri::PhysicalSize::new(268, 520));
     let panel_width = window_size.width as f64;
     let panel_height = window_size.height as f64;
 
