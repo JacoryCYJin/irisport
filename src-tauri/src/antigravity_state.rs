@@ -1,53 +1,41 @@
 use crate::paths;
 use crate::sources;
-use crate::store::Store;
+use crate::store::{SessionView, Store};
 use crate::tray;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::fs;
 use std::path::Path;
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
+
+const STALE_RUNNING_GRACE_MS: i64 = 10_000;
+
+#[derive(Debug, PartialEq, Eq)]
+enum ExternalSummary {
+    Missing,
+    Child,
+    TopLevel {
+        status: String,
+        not_fully_idle: bool,
+        killed: bool,
+    },
+}
 
 pub fn start(app: AppHandle, store: Store) {
     thread::spawn(move || loop {
         thread::sleep(Duration::from_millis(500));
 
-        let Ok(sessions) = store.antigravity_sync_sessions() else {
-            continue;
-        };
-        if sessions.is_empty() {
-            continue;
-        }
+        let frontmost_is_host = is_antigravity_host_bundle(frontmost_bundle_id().as_deref());
+        let (changed, completed) = reconcile_sessions_with_focus(
+            &store,
+            &paths::antigravity_home(),
+            now_ms(),
+            frontmost_is_host,
+        );
 
-        let home = paths::antigravity_home();
-        let summaries_db = home.join("conversation_summaries.db");
-        let annotations_dir = home.join("annotations");
-
-        let mut children = Vec::new();
-        let mut unread = Vec::new();
-        for (session_id, pending, last_result_at) in sessions {
-            if is_child_conversation_in_db(&summaries_db, &session_id) {
-                children.push((sources::ANTIGRAVITY.to_string(), session_id));
-            } else if !pending {
-                unread.push((session_id, last_result_at));
-            }
-        }
-
-        let mut changed = false;
-        if !children.is_empty() {
-            if let Ok(removed) = store.remove_sessions(&children) {
-                changed |= removed > 0;
-            }
-        }
-
-        if !unread.is_empty() && annotations_dir.is_dir() {
-            let seen = collect_seen_sessions(&annotations_dir, &unread);
-            if !seen.is_empty() {
-                if let Ok(updated) = store.mark_seen_sessions(&seen) {
-                    changed |= updated > 0;
-                }
-            }
+        for view in completed {
+            let _ = app.emit("task-completed", &view);
         }
 
         if changed {
@@ -61,36 +49,157 @@ pub fn start(app: AppHandle, store: Store) {
     });
 }
 
+#[allow(dead_code)]
+fn reconcile_sessions(store: &Store, home: &Path, now: i64) -> (bool, Vec<SessionView>) {
+    reconcile_sessions_with_focus(store, home, now, false)
+}
+
+fn reconcile_sessions_with_focus(
+    store: &Store,
+    home: &Path,
+    now: i64,
+    frontmost_is_host: bool,
+) -> (bool, Vec<SessionView>) {
+    let Ok(sessions) = store.antigravity_sync_sessions() else {
+        return (false, Vec::new());
+    };
+    if sessions.is_empty() {
+        return (false, Vec::new());
+    }
+
+    let summaries_db = home.join("conversation_summaries.db");
+    let annotations_dir = home.join("annotations");
+    let conversations_dir = home.join("conversations");
+
+    let mut to_remove = Vec::new();
+    let mut unread = Vec::new();
+    let mut completed = Vec::new();
+    let mut changed = false;
+
+    for (session_id, pending, started_at, result_at) in sessions {
+        match inspect_conversation(&summaries_db, &session_id) {
+            Some(ExternalSummary::Child) => {
+                to_remove.push((sources::ANTIGRAVITY.to_string(), session_id));
+            }
+            Some(ExternalSummary::Missing) => {
+                if pending
+                    && now - started_at >= STALE_RUNNING_GRACE_MS
+                    && !conversations_dir.join(format!("{session_id}.pb")).exists()
+                {
+                    to_remove.push((sources::ANTIGRAVITY.to_string(), session_id));
+                } else if !pending {
+                    unread.push((session_id, result_at));
+                }
+            }
+            Some(ExternalSummary::TopLevel {
+                status,
+                not_fully_idle,
+                killed,
+            }) => {
+                if pending && now - started_at >= STALE_RUNNING_GRACE_MS {
+                    if killed || is_terminal_error_or_cancel_status(&status) {
+                        if store
+                            .mark_interrupted_session(sources::ANTIGRAVITY, &session_id, now)
+                            .unwrap_or(false)
+                        {
+                            changed = true;
+                        }
+                    } else if status == "CASCADE_RUN_STATUS_IDLE" && !not_fully_idle {
+                        if let Ok(Some(view)) = store.complete_running_session_from_external(
+                            sources::ANTIGRAVITY,
+                            &session_id,
+                            now,
+                        ) {
+                            changed = true;
+                            completed.push(view);
+                            unread.push((session_id, now));
+                        }
+                    }
+                } else if !pending {
+                    unread.push((session_id, result_at));
+                }
+            }
+            None => {
+                if !pending {
+                    unread.push((session_id, result_at));
+                }
+            }
+        }
+    }
+
+    if !to_remove.is_empty() {
+        if let Ok(removed) = store.remove_sessions(&to_remove) {
+            changed |= removed > 0;
+        }
+    }
+
+    if !unread.is_empty() && annotations_dir.is_dir() {
+        let seen = collect_seen_sessions(&annotations_dir, &unread, frontmost_is_host);
+        if !seen.is_empty() {
+            if let Ok(updated) = store.mark_seen_sessions(&seen) {
+                changed |= updated > 0;
+            }
+        }
+    }
+
+    (changed, completed)
+}
+
 pub fn is_child_conversation(session_id: &str) -> bool {
     let db_path = paths::antigravity_home().join("conversation_summaries.db");
     is_child_conversation_in_db(&db_path, session_id)
 }
 
 fn is_child_conversation_in_db(db_path: &Path, session_id: &str) -> bool {
+    matches!(
+        inspect_conversation(db_path, session_id),
+        Some(ExternalSummary::Child)
+    )
+}
+
+fn inspect_conversation(db_path: &Path, session_id: &str) -> Option<ExternalSummary> {
     if !db_path.is_file() {
-        return false;
+        return None;
     }
-    let Ok(conn) = Connection::open_with_flags(
+    let conn = Connection::open_with_flags(
         db_path,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    ) else {
-        return false;
-    };
+    )
+    .ok()?;
     let _ = conn.busy_timeout(Duration::from_millis(200));
 
-    let from_summaries: Option<i64> = conn
+    let summary = conn
         .query_row(
-            "SELECT 1 FROM conversation_summaries
-             WHERE conversation_id = ?1
-               AND (COALESCE(parent_conversation_id, '') != '' OR COALESCE(nesting_depth, 0) > 0)",
+            "SELECT COALESCE(parent_conversation_id, ''),
+                    COALESCE(nesting_depth, 0),
+                    COALESCE(status, ''),
+                    COALESCE(not_fully_idle, 0),
+                    COALESCE(killed, 0)
+             FROM conversation_summaries
+             WHERE conversation_id = ?1",
             params![session_id],
-            |row| row.get(0),
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                ))
+            },
         )
         .optional()
-        .ok()
-        .flatten();
-    if from_summaries.is_some() {
-        return true;
+        .ok()?;
+
+    if let Some((parent_id, nesting_depth, status, not_fully_idle, killed)) = summary {
+        if !parent_id.is_empty() || nesting_depth > 0 {
+            return Some(ExternalSummary::Child);
+        }
+        return Some(ExternalSummary::TopLevel {
+            status,
+            not_fully_idle: not_fully_idle != 0,
+            killed: killed != 0,
+        });
     }
 
     let from_parents: Option<i64> = conn
@@ -102,15 +211,82 @@ fn is_child_conversation_in_db(db_path: &Path, session_id: &str) -> bool {
         .optional()
         .ok()
         .flatten();
-    from_parents.is_some()
+    if from_parents.is_some() {
+        Some(ExternalSummary::Child)
+    } else {
+        Some(ExternalSummary::Missing)
+    }
+}
+
+fn is_terminal_error_or_cancel_status(status: &str) -> bool {
+    let upper = status.to_ascii_uppercase();
+    upper.contains("ERROR") || upper.contains("FAILED") || upper.contains("CANCEL")
+}
+
+#[cfg(target_os = "macos")]
+fn frontmost_bundle_id() -> Option<String> {
+    use objc2_app_kit::NSWorkspace;
+    let workspace = NSWorkspace::sharedWorkspace();
+    let app = workspace.frontmostApplication()?;
+    let identifier = app.bundleIdentifier()?;
+    Some(identifier.to_string())
+}
+
+#[cfg(not(target_os = "macos"))]
+fn frontmost_bundle_id() -> Option<String> {
+    None
+}
+
+fn is_antigravity_host_bundle(bundle_id: Option<&str>) -> bool {
+    matches!(
+        bundle_id,
+        Some("com.google.antigravity" | "com.microsoft.VSCode")
+    )
+}
+
+fn latest_viewed_session_id(annotations_dir: &Path) -> Option<String> {
+    let entries = fs::read_dir(annotations_dir).ok()?;
+    let mut best: Option<(i64, String)> = None;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("pbtxt") {
+            continue;
+        }
+        let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
+            continue;
+        };
+        let Ok(text) = fs::read_to_string(&path) else {
+            continue;
+        };
+        let Some(view_ms) = parse_last_user_view_time_ms(&text) else {
+            continue;
+        };
+        if best
+            .as_ref()
+            .is_none_or(|(best_ms, _)| view_ms > *best_ms)
+        {
+            best = Some((view_ms, session_id.to_string()));
+        }
+    }
+    best.map(|(_, session_id)| session_id)
 }
 
 fn collect_seen_sessions(
     annotations_dir: &Path,
     unread: &[(String, i64)],
+    frontmost_is_host: bool,
 ) -> Vec<(String, String)> {
+    let latest_viewed = if frontmost_is_host {
+        latest_viewed_session_id(annotations_dir)
+    } else {
+        None
+    };
     let mut seen = Vec::new();
     for (session_id, last_result_at) in unread {
+        if frontmost_is_host && latest_viewed.as_deref() == Some(session_id.as_str()) {
+            seen.push((sources::ANTIGRAVITY.to_string(), session_id.clone()));
+            continue;
+        }
         let path = annotations_dir.join(format!("{session_id}.pbtxt"));
         let Ok(text) = fs::read_to_string(&path) else {
             continue;
@@ -165,6 +341,13 @@ fn parse_pbtxt_int_field(block: &str, field: &str) -> Option<i64> {
     None
 }
 
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|duration| duration.as_millis() as i64)
+        .unwrap_or(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -192,6 +375,34 @@ mod tests {
             cwd: None,
             client_type: Some("antigravity_desktop".to_string()),
         }
+    }
+
+    fn start(session_id: &str, turn_id: &str, t: i64) -> HookEvent {
+        HookEvent {
+            event: "UserPromptSubmit".to_string(),
+            prompt: Some("测试任务".to_string()),
+            ..stop(session_id, turn_id, t)
+        }
+    }
+
+    fn setup_summaries_db(db_path: &Path) -> Connection {
+        let conn = Connection::open(db_path).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE conversation_summaries (
+                conversation_id TEXT PRIMARY KEY,
+                parent_conversation_id TEXT NOT NULL DEFAULT '',
+                nesting_depth INTEGER NOT NULL DEFAULT 0,
+                status TEXT NOT NULL DEFAULT '',
+                not_fully_idle INTEGER NOT NULL DEFAULT 0,
+                killed INTEGER NOT NULL DEFAULT 0
+             );
+             CREATE TABLE conversation_parents (
+                conversation_id TEXT PRIMARY KEY,
+                parent_id TEXT NOT NULL
+             );",
+        )
+        .unwrap();
+        conn
     }
 
     #[test]
@@ -232,10 +443,10 @@ mod tests {
             .antigravity_sync_sessions()
             .unwrap()
             .into_iter()
-            .filter(|(_, pending, _)| !pending)
-            .map(|(id, _, result_at)| (id, result_at))
+            .filter(|(_, pending, _, _)| !pending)
+            .map(|(id, _, _, result_at)| (id, result_at))
             .collect();
-        assert!(collect_seen_sessions(&dir, &unread).is_empty());
+        assert!(collect_seen_sessions(&dir, &unread, false).is_empty());
 
         // At or after result completed -> marked seen
         fs::write(
@@ -243,7 +454,7 @@ mod tests {
             "last_user_view_time:{seconds:1795925673  nanos:500000000}",
         )
         .unwrap();
-        let seen = collect_seen_sessions(&dir, &unread);
+        let seen = collect_seen_sessions(&dir, &unread, false);
         assert_eq!(seen.len(), 1);
         assert_eq!(store.mark_seen_sessions(&seen).unwrap(), 1);
         assert_eq!(store.count_unread().unwrap(), 0);
@@ -261,8 +472,64 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
 
-        let seen = collect_seen_sessions(&dir, &[("missing".to_string(), 1000)]);
+        let seen = collect_seen_sessions(&dir, &[("missing".to_string(), 1000)], false);
         assert!(seen.is_empty());
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn foreground_host_clears_currently_open_conversation_even_without_new_view_time() {
+        let dir = std::env::temp_dir().join(format!(
+            "irisport-antigravity-fg-open-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("c1.pbtxt"),
+            "last_user_view_time:{seconds:1795925670  nanos:0}",
+        )
+        .unwrap();
+        let unread = vec![("c1".to_string(), 1_795_925_680_000)];
+
+        // Background app -> stays unread
+        assert!(collect_seen_sessions(&dir, &unread, false).is_empty());
+        // Host app is frontmost and c1 is the latest viewed conversation -> marked seen
+        assert_eq!(
+            collect_seen_sessions(&dir, &unread, true),
+            vec![(sources::ANTIGRAVITY.to_string(), "c1".to_string())]
+        );
+        assert!(is_antigravity_host_bundle(Some("com.google.antigravity")));
+        assert!(is_antigravity_host_bundle(Some("com.microsoft.VSCode")));
+        assert!(!is_antigravity_host_bundle(Some("com.google.Chrome")));
+
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn foreground_host_does_not_clear_background_conversation_when_another_is_newer() {
+        let dir = std::env::temp_dir().join(format!(
+            "irisport-antigravity-fg-other-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
+        fs::write(
+            dir.join("c1.pbtxt"),
+            "last_user_view_time:{seconds:1795925670  nanos:0}",
+        )
+        .unwrap();
+        fs::write(
+            dir.join("c2.pbtxt"),
+            "last_user_view_time:{seconds:1795925690  nanos:0}",
+        )
+        .unwrap();
+        let unread = vec![("c1".to_string(), 1_795_925_680_000)];
+
+        assert!(collect_seen_sessions(&dir, &unread, true).is_empty());
 
         let _ = fs::remove_dir_all(dir);
     }
@@ -274,19 +541,10 @@ mod tests {
             std::process::id()
         ));
         let _ = fs::remove_file(&db_path);
-        let conn = Connection::open(&db_path).unwrap();
+        let conn = setup_summaries_db(&db_path);
         conn.execute_batch(
-            "CREATE TABLE conversation_summaries (
-                conversation_id TEXT PRIMARY KEY,
-                parent_conversation_id TEXT NOT NULL DEFAULT '',
-                nesting_depth INTEGER NOT NULL DEFAULT 0
-             );
-             CREATE TABLE conversation_parents (
-                conversation_id TEXT PRIMARY KEY,
-                parent_id TEXT NOT NULL
-             );
-             INSERT INTO conversation_summaries VALUES ('top', '', 0);
-             INSERT INTO conversation_summaries VALUES ('sub-1', 'top', 1);
+            "INSERT INTO conversation_summaries VALUES ('top', '', 0, 'CASCADE_RUN_STATUS_RUNNING', 0, 0);
+             INSERT INTO conversation_summaries VALUES ('sub-1', 'top', 1, 'CASCADE_RUN_STATUS_IDLE', 0, 0);
              INSERT INTO conversation_parents VALUES ('sub-2', 'top');",
         )
         .unwrap();
@@ -298,5 +556,115 @@ mod tests {
         assert!(is_child_conversation_in_db(&db_path, "sub-2"));
 
         let _ = fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn deleted_running_conversation_is_removed_after_grace() {
+        let (store, db_path) = store("deleted-running");
+        let home = std::env::temp_dir().join(format!(
+            "irisport-antigravity-deleted-home-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("conversations")).unwrap();
+        let conn = setup_summaries_db(&home.join("conversation_summaries.db"));
+        drop(conn);
+
+        store.apply(&start("deleted-1", "p1", 1_000)).unwrap();
+
+        // Within grace window -> keep running
+        let (changed, _) = reconcile_sessions(&store, &home, 5_000);
+        assert!(!changed);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+
+        // If .pb file still exists -> keep running
+        fs::write(home.join("conversations/deleted-1.pb"), b"pb").unwrap();
+        let (changed, _) = reconcile_sessions(&store, &home, 20_000);
+        assert!(!changed);
+        assert_eq!(store.list_sessions().unwrap().len(), 1);
+
+        // Once .pb is also gone past grace -> removed
+        fs::remove_file(home.join("conversations/deleted-1.pb")).unwrap();
+        let (changed, _) = reconcile_sessions(&store, &home, 20_000);
+        assert!(changed);
+        assert!(store.list_sessions().unwrap().is_empty());
+
+        let _ = fs::remove_file(db_path);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn idle_and_killed_running_conversations_are_reconciled_after_grace() {
+        let (store, db_path) = store("idle-killed");
+        let home = std::env::temp_dir().join(format!(
+            "irisport-antigravity-reconcile-home-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("annotations")).unwrap();
+        let conn = setup_summaries_db(&home.join("conversation_summaries.db"));
+        conn.execute_batch(
+            "INSERT INTO conversation_summaries VALUES ('idle-1', '', 0, 'CASCADE_RUN_STATUS_IDLE', 0, 0);
+             INSERT INTO conversation_summaries VALUES ('sub-wait', '', 0, 'CASCADE_RUN_STATUS_IDLE', 1, 0);
+             INSERT INTO conversation_summaries VALUES ('killed-1', '', 0, 'CASCADE_RUN_STATUS_RUNNING', 0, 1);",
+        )
+        .unwrap();
+        drop(conn);
+
+        store.apply(&start("idle-1", "p1", 1_000)).unwrap();
+        store.apply(&start("sub-wait", "p2", 1_000)).unwrap();
+        store.apply(&start("killed-1", "p3", 1_000)).unwrap();
+
+        // Within grace window -> nothing changes
+        let (changed, completed) = reconcile_sessions(&store, &home, 5_000);
+        assert!(!changed);
+        assert!(completed.is_empty());
+
+        // Past grace window -> idle-1 completes, killed-1 interrupts, sub-wait stays running
+        let (changed, completed) = reconcile_sessions(&store, &home, 20_000);
+        assert!(changed);
+        assert_eq!(completed.len(), 1);
+        assert_eq!(completed[0].session_id, "idle-1");
+        assert_eq!(completed[0].state, "completed");
+
+        let remaining = store.list_sessions().unwrap();
+        assert_eq!(remaining.len(), 2);
+        let idle = remaining.iter().find(|s| s.session_id == "idle-1").unwrap();
+        assert_eq!(idle.state, "completed");
+        assert!(idle.unread);
+        let waiting = remaining.iter().find(|s| s.session_id == "sub-wait").unwrap();
+        assert_eq!(waiting.state, "running");
+
+        let _ = fs::remove_file(db_path);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn error_and_cancel_statuses_are_reconciled_as_interrupted_after_grace() {
+        let (store, db_path) = store("error-status");
+        let home = std::env::temp_dir().join(format!(
+            "irisport-antigravity-error-home-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("annotations")).unwrap();
+        let conn = setup_summaries_db(&home.join("conversation_summaries.db"));
+        conn.execute_batch(
+            "INSERT INTO conversation_summaries VALUES ('err-1', '', 0, 'CASCADE_RUN_STATUS_ERROR', 0, 0);
+             INSERT INTO conversation_summaries VALUES ('cancel-1', '', 0, 'CASCADE_RUN_STATUS_CANCELED', 0, 0);",
+        )
+        .unwrap();
+        drop(conn);
+
+        store.apply(&start("err-1", "p1", 1_000)).unwrap();
+        store.apply(&start("cancel-1", "p2", 1_000)).unwrap();
+
+        let (changed, completed) = reconcile_sessions(&store, &home, 20_000);
+        assert!(changed);
+        assert!(completed.is_empty());
+        assert!(store.list_sessions().unwrap().is_empty());
+
+        let _ = fs::remove_file(db_path);
+        let _ = fs::remove_dir_all(&home);
     }
 }

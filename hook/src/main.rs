@@ -18,6 +18,8 @@ enum SourceArg {
     KimiCode,
     WorkBuddy,
     Antigravity,
+    Qoder,
+    Claude,
 }
 
 #[derive(Debug)]
@@ -48,6 +50,8 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "kimi-code" => Some(SourceArg::KimiCode),
             "workbuddy" => Some(SourceArg::WorkBuddy),
             "antigravity" => Some(SourceArg::Antigravity),
+            "qoder" => Some(SourceArg::Qoder),
+            "claude" => Some(SourceArg::Claude),
             _ => None,
         })
         .unwrap_or(SourceArg::Codex);
@@ -181,6 +185,53 @@ fn normalize_event(
                 "explicit:workbuddy".to_string(),
             )
         }
+        SourceArg::Qoder => {
+            if event == "Stop"
+                && payload
+                    .get("stop_hook_active")
+                    .and_then(|value| value.as_bool())
+                    == Some(true)
+            {
+                return None;
+            }
+            let canonical_event = match event.as_str() {
+                "UserPromptSubmit" => "UserPromptSubmit",
+                "Stop" => "Stop",
+                "SessionEnd" => "Interrupt",
+                _ => return None,
+            };
+            let turn_id = event_turn_id(payload, canonical_event, now);
+            (
+                canonical_event.to_string(),
+                turn_id,
+                "qoder".to_string(),
+                "explicit:qoder".to_string(),
+            )
+        }
+        SourceArg::Claude => {
+            if event == "Stop"
+                && payload
+                    .get("stop_hook_active")
+                    .and_then(|value| value.as_bool())
+                    == Some(true)
+            {
+                return None;
+            }
+            let canonical_event = match event.as_str() {
+                "UserPromptSubmit" => "UserPromptSubmit",
+                "Stop" => "Stop",
+                "StopFailure" => "StopFailure",
+                "SessionEnd" => "Interrupt",
+                _ => return None,
+            };
+            let turn_id = event_turn_id(payload, canonical_event, now);
+            (
+                canonical_event.to_string(),
+                turn_id,
+                "claude".to_string(),
+                "explicit:claude".to_string(),
+            )
+        }
         SourceArg::Antigravity => unreachable!(),
     };
 
@@ -189,8 +240,12 @@ fn normalize_event(
     } else {
         None
     };
-    let client_type = string_field(payload, "client_type")
-        .or_else(|| (source_arg == SourceArg::WorkBuddy).then(|| "workbuddy_desktop".to_string()));
+    let client_type = string_field(payload, "client_type").or_else(|| match source_arg {
+        SourceArg::WorkBuddy => Some("workbuddy_desktop".to_string()),
+        SourceArg::Qoder => Some("qoder_desktop".to_string()),
+        SourceArg::Claude => Some("claude_code".to_string()),
+        _ => None,
+    });
     Some(NormalizedEvent {
         event,
         session_id,
@@ -231,7 +286,12 @@ fn normalize_antigravity_event(
                 | "MAX_TOKEN_BUDGET_EXCEEDED"
                 | "TERMINAL_CUSTOM_HOOK",
             ) => "StopFailure",
-            _ => "Stop",
+            _ => {
+                if payload.get("fullyIdle").and_then(|value| value.as_bool()) == Some(false) {
+                    return None;
+                }
+                "Stop"
+            }
         },
         _ => return None,
     };
@@ -730,5 +790,176 @@ mod tests {
             )
             .is_none());
         }
+    }
+
+    #[test]
+    fn antigravity_non_idle_stop_is_ignored_while_cancel_and_error_still_end() {
+        assert!(normalize_event(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-1",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": false
+            }),
+            SourceArg::Antigravity,
+            200,
+        )
+        .is_none());
+
+        let idle_stop = normalize_event(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-1",
+                "terminationReason": "NO_TOOL_CALL",
+                "fullyIdle": true
+            }),
+            SourceArg::Antigravity,
+            250,
+        )
+        .unwrap();
+        assert_eq!(idle_stop.event, "Stop");
+
+        let canceled = normalize_event(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-1",
+                "terminationReason": "USER_CANCELED",
+                "fullyIdle": false
+            }),
+            SourceArg::Antigravity,
+            300,
+        )
+        .unwrap();
+        assert_eq!(canceled.event, "Interrupt");
+
+        let failed = normalize_event(
+            &json!({
+                "hookEventName": "Stop",
+                "conversationId": "conv-1",
+                "terminationReason": "ERROR",
+                "fullyIdle": false
+            }),
+            SourceArg::Antigravity,
+            350,
+        )
+        .unwrap();
+        assert_eq!(failed.event, "StopFailure");
+    }
+
+    #[test]
+    fn qoder_prompt_stop_and_session_end_are_normalized() {
+        let prompt = normalize_event(
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "q-1",
+                "prompt": "接入 Qoder",
+                "cwd": "/tmp/qoder"
+            }),
+            SourceArg::Qoder,
+            100,
+        )
+        .unwrap();
+        assert_eq!(prompt.event, "UserPromptSubmit");
+        assert_eq!(prompt.source, "qoder");
+        assert_eq!(prompt.prompt.as_deref(), Some("接入 Qoder"));
+        assert_eq!(prompt.client_type.as_deref(), Some("qoder_desktop"));
+
+        let stop = normalize_event(
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "q-1"
+            }),
+            SourceArg::Qoder,
+            200,
+        )
+        .unwrap();
+        assert_eq!(stop.event, "Stop");
+        assert_eq!(stop.source, "qoder");
+
+        assert!(normalize_event(
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "q-1",
+                "stop_hook_active": true
+            }),
+            SourceArg::Qoder,
+            250,
+        )
+        .is_none());
+
+        let ended = normalize_event(
+            &json!({
+                "hook_event_name": "SessionEnd",
+                "session_id": "q-1"
+            }),
+            SourceArg::Qoder,
+            300,
+        )
+        .unwrap();
+        assert_eq!(ended.event, "Interrupt");
+    }
+
+    #[test]
+    fn claude_prompt_stop_failure_and_session_end_are_normalized() {
+        let prompt = normalize_event(
+            &json!({
+                "hook_event_name": "UserPromptSubmit",
+                "session_id": "c-1",
+                "prompt": "接入 Claude",
+                "cwd": "/tmp/claude"
+            }),
+            SourceArg::Claude,
+            100,
+        )
+        .unwrap();
+        assert_eq!(prompt.event, "UserPromptSubmit");
+        assert_eq!(prompt.source, "claude");
+        assert_eq!(prompt.prompt.as_deref(), Some("接入 Claude"));
+        assert_eq!(prompt.client_type.as_deref(), Some("claude_code"));
+
+        let stop = normalize_event(
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "c-1"
+            }),
+            SourceArg::Claude,
+            200,
+        )
+        .unwrap();
+        assert_eq!(stop.event, "Stop");
+        assert_eq!(stop.source, "claude");
+
+        assert!(normalize_event(
+            &json!({
+                "hook_event_name": "Stop",
+                "session_id": "c-1",
+                "stop_hook_active": true
+            }),
+            SourceArg::Claude,
+            220,
+        )
+        .is_none());
+
+        let failed = normalize_event(
+            &json!({
+                "hook_event_name": "StopFailure",
+                "session_id": "c-1"
+            }),
+            SourceArg::Claude,
+            250,
+        )
+        .unwrap();
+        assert_eq!(failed.event, "StopFailure");
+
+        let ended = normalize_event(
+            &json!({
+                "hook_event_name": "SessionEnd",
+                "session_id": "c-1"
+            }),
+            SourceArg::Claude,
+            300,
+        )
+        .unwrap();
+        assert_eq!(ended.event, "Interrupt");
     }
 }

@@ -115,8 +115,13 @@ fn reconcile_cancelled_sessions_at(store: &Store, index_path: &Path) -> StoreRes
             continue;
         };
         let started_at = session.last_prompt_at.unwrap_or(session.updated_at);
+        let is_terminal = state
+            .last_turn_reason
+            .as_deref()
+            .map(is_terminal_turn_reason)
+            .unwrap_or(false);
         if state.id == session.session_id
-            && state.last_turn_reason.as_deref() == Some("cancelled")
+            && is_terminal
             && state.updated_at >= started_at
             && store.mark_interrupted_session(
                 sources::KIMI_CODE,
@@ -128,6 +133,13 @@ fn reconcile_cancelled_sessions_at(store: &Store, index_path: &Path) -> StoreRes
         }
     }
     Ok(changed)
+}
+
+fn is_terminal_turn_reason(reason: &str) -> bool {
+    matches!(
+        reason.trim().to_ascii_lowercase().as_str(),
+        "cancelled" | "canceled" | "failed" | "error" | "interrupted" | "aborted"
+    )
 }
 
 fn read_unread_snapshot(path: &Path) -> Result<Option<UnreadSnapshot>, String> {
@@ -505,5 +517,23 @@ mod tests {
         assert_eq!(store.list_sessions().unwrap()[0].state, "running");
         let _ = std::fs::remove_file(path);
         let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn error_and_failed_turn_reasons_interrupt_the_running_turn() {
+        for reason in ["error", "failed"] {
+            let (store, path) = store(&format!("terminal-{reason}"));
+            store.apply(&start("s1", "t1", 100)).unwrap();
+            let root = std::env::temp_dir().join(format!(
+                "irisport-kimi-{reason}-{}",
+                std::process::id()
+            ));
+            let index = root.join("session_index.jsonl");
+            write_session_state(&index, "s1", Some(reason), 500);
+            assert_eq!(reconcile_cancelled_sessions_at(&store, &index).unwrap(), 1);
+            assert!(store.list_sessions().unwrap().is_empty());
+            let _ = std::fs::remove_file(path);
+            let _ = std::fs::remove_dir_all(root);
+        }
     }
 }

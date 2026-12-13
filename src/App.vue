@@ -8,10 +8,18 @@ import {
   sendNotification,
 } from "@tauri-apps/plugin-notification";
 import AppIcon from "./components/AppIcon.vue";
+import QuotaStrip from "./components/QuotaStrip.vue";
 import SessionRow from "./components/SessionRow.vue";
-import { api, type Preferences, type SessionView } from "./lib/api";
+import {
+  api,
+  applyDocumentTheme,
+  type Preferences,
+  type QuotaItem,
+  type SessionView,
+} from "./lib/api";
 
 const sessions = ref<SessionView[]>([]);
+const quotas = ref<QuotaItem[]>([]);
 const preferences = ref<Preferences | null>(null);
 const busy = ref(false);
 const message = ref("");
@@ -22,6 +30,7 @@ const now = ref(Date.now());
 let unlisteners: UnlistenFn[] = [];
 let notificationListener: { unregister: () => Promise<void> } | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
+let quotaTimer: ReturnType<typeof setInterval> | null = null;
 
 async function refreshSessions() {
   try {
@@ -31,9 +40,16 @@ async function refreshSessions() {
   }
 }
 
+async function refreshQuotas() {
+  try {
+    quotas.value = await api.listQuotas();
+  } catch {}
+}
+
 async function refreshPreferences() {
   try {
     preferences.value = await api.preferences();
+    applyDocumentTheme(preferences.value.theme);
   } catch (error) {
     setMessage(`读取偏好失败：${String(error)}`, "error");
   }
@@ -49,21 +65,23 @@ async function fitPanelHeight() {
   const panel = panelRef.value;
   if (!panel) return;
   const content = panel.querySelector<HTMLElement>(".list-content");
+  const quotaStrip = panel.querySelector<HTMLElement>(".quota-strip-wrap");
   const footer = panel.querySelector<HTMLElement>(".panel-footer");
   const statusMessage = panel.querySelector<HTMLElement>(".message");
-  if (!content || !footer) return;
+  if (!footer) return;
+  const listHeight = content ? content.scrollHeight + 16 : 0;
   const target =
-    content.scrollHeight +
-    16 +
+    listHeight +
+    (quotaStrip?.offsetHeight ?? 0) +
     footer.offsetHeight +
     (statusMessage?.offsetHeight ?? 0) +
     2;
   try {
-    await api.setPanelHeight(Math.round(Math.min(520, Math.max(120, target))));
+    await api.setPanelHeight(Math.round(Math.min(520, Math.max(96, target))));
   } catch {}
 }
 
-watch([sessions, message], () => {
+watch([sessions, quotas, message], () => {
   void fitPanelHeight();
 });
 
@@ -80,6 +98,20 @@ async function openSession(session: SessionView) {
     await refreshSessions();
   } catch (error) {
     setMessage(`打开失败，提醒已保留：${String(error)}`, "error");
+  } finally {
+    busy.value = false;
+  }
+}
+
+async function dismissSession(session: SessionView) {
+  if (busy.value) return;
+  busy.value = true;
+  try {
+    await api.dismissSession(session);
+    setMessage("");
+    await refreshSessions();
+  } catch (error) {
+    setMessage(`清除任务失败：${String(error)}`, "error");
   } finally {
     busy.value = false;
   }
@@ -143,13 +175,14 @@ async function setupNotifications() {
         const source = event.notification?.extra.source;
         const sessionId = event.notification?.extra.sessionId;
         if (typeof source === "string" && typeof sessionId === "string") {
-          if (source !== "codex") {
-            await api.showPanel();
-            return;
-          }
+          const matched = sessions.value.find(
+            (item) => item.source === source && item.session_id === sessionId,
+          );
           const result = await api.openSession({ source, session_id: sessionId });
           if (!result.ok) {
-            setMessage(result.message || "打开失败，提醒已保留。", "error");
+            if (matched?.supports_open) {
+              setMessage(result.message || "打开失败，提醒已保留。", "error");
+            }
             await api.showPanel();
           }
           await refreshSessions();
@@ -162,16 +195,21 @@ async function setupNotifications() {
 }
 
 onMounted(async () => {
-  await Promise.all([refreshSessions(), refreshPreferences()]);
+  await Promise.all([refreshSessions(), refreshQuotas(), refreshPreferences()]);
   await fitPanelHeight();
-  unlisteners.push(await listen("sessions-updated", refreshSessions));
+  unlisteners.push(
+    await listen("sessions-updated", () => {
+      void Promise.all([refreshSessions(), refreshQuotas()]);
+    }),
+  );
+  unlisteners.push(await listen("source-status-updated", refreshQuotas));
   unlisteners.push(await listen("preferences-updated", refreshPreferences));
   unlisteners.push(await listen<SessionView>("task-completed", (event) => {
     void notifyResult(event.payload);
   }));
   unlisteners.push(
     await listen("panel-opened", async () => {
-      await Promise.all([refreshSessions(), refreshPreferences()]);
+      await Promise.all([refreshSessions(), refreshQuotas(), refreshPreferences()]);
       await fitPanelHeight();
     }),
   );
@@ -179,6 +217,9 @@ onMounted(async () => {
   clockTimer = setInterval(() => {
     now.value = Date.now();
   }, 1000);
+  quotaTimer = setInterval(() => {
+    void refreshQuotas();
+  }, 60_000);
   window.addEventListener("keydown", onKeydown);
 });
 
@@ -187,13 +228,25 @@ onUnmounted(() => {
   unlisteners = [];
   if (notificationListener) void notificationListener.unregister();
   if (clockTimer) clearInterval(clockTimer);
+  if (quotaTimer) clearInterval(quotaTimer);
   window.removeEventListener("keydown", onKeydown);
 });
 </script>
 
 <template>
   <main ref="panelRef" class="panel">
-    <section class="list" aria-label="Agent 任务与待查看结果">
+    <QuotaStrip
+      v-if="quotas.length > 0"
+      :items="quotas"
+      :now="now"
+      :compact="sessions.length === 0"
+    />
+
+    <section
+      v-if="sessions.length > 0 || quotas.length === 0"
+      class="list"
+      aria-label="Agent 任务与待查看结果"
+    >
       <div class="list-content">
         <div v-if="sessions.length === 0" class="empty">
           <p class="empty-title">暂无待查看的结果</p>
@@ -206,6 +259,7 @@ onUnmounted(() => {
           :busy="busy"
           :now="now"
           @open="openSession"
+          @dismiss="dismissSession"
         />
       </div>
     </section>
