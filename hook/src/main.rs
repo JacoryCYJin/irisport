@@ -20,6 +20,12 @@ enum SourceArg {
     Antigravity,
     Qoder,
     Claude,
+    Cursor,
+    Windsurf,
+    GeminiCli,
+    Copilot,
+    OpenCode,
+    Pi,
 }
 
 #[derive(Debug)]
@@ -52,29 +58,43 @@ fn run() -> Result<(), Box<dyn std::error::Error>> {
             "antigravity" => Some(SourceArg::Antigravity),
             "qoder" => Some(SourceArg::Qoder),
             "claude" => Some(SourceArg::Claude),
+            "cursor" => Some(SourceArg::Cursor),
+            "windsurf" => Some(SourceArg::Windsurf),
+            "gemini-cli" => Some(SourceArg::GeminiCli),
+            "copilot" => Some(SourceArg::Copilot),
+            "opencode" => Some(SourceArg::OpenCode),
+            "pi" => Some(SourceArg::Pi),
             _ => None,
         })
         .unwrap_or(SourceArg::Codex);
 
     let result = run_inner(source_arg, probe);
-    if source_arg == SourceArg::Antigravity {
-        println!("{{}}");
+    match &result {
+        Ok(Some(raw_event)) if source_arg == SourceArg::Cursor && raw_event == "beforeSubmitPrompt" => {
+            println!("{{\"continue\":true}}");
+        }
+        _ if source_arg == SourceArg::Cursor => println!("{{}}"),
+        _ if matches!(source_arg, SourceArg::Antigravity | SourceArg::GeminiCli | SourceArg::Windsurf) => {
+            println!("{{}}");
+        }
+        _ => {}
     }
-    result
+    result.map(|_| ())
 }
 
-fn run_inner(source_arg: SourceArg, probe: bool) -> Result<(), Box<dyn std::error::Error>> {
+fn run_inner(source_arg: SourceArg, probe: bool) -> Result<Option<String>, Box<dyn std::error::Error>> {
     let mut input = String::new();
     std::io::stdin()
         .take(MAX_INPUT)
         .read_to_string(&mut input)?;
     let payload: serde_json::Value = match serde_json::from_str(&input) {
         Ok(value) => value,
-        Err(_) => return Ok(()),
+        Err(_) => return Ok(None),
     };
+    let raw_event = extract_event_name(&payload, source_arg);
     let now = now_ms();
     let Some(event) = normalize_event(&payload, source_arg, now) else {
-        return Ok(());
+        return Ok(raw_event);
     };
     let home = support_home();
 
@@ -89,7 +109,7 @@ fn run_inner(source_arg: SourceArg, probe: bool) -> Result<(), Box<dyn std::erro
             "deep_link": deep_link(&event.source, &event.session_id),
         });
         append_json(&home.join("probe/events.jsonl"), &record)?;
-        return Ok(());
+        return Ok(raw_event);
     }
 
     let mut record = json!({
@@ -112,7 +132,35 @@ fn run_inner(source_arg: SourceArg, probe: bool) -> Result<(), Box<dyn std::erro
         record["client_type"] = json!(client_type);
     }
     write_inbox_event(&home, &record)?;
-    Ok(())
+    Ok(raw_event)
+}
+
+fn extract_event_name(payload: &serde_json::Value, source_arg: SourceArg) -> Option<String> {
+    match source_arg {
+        SourceArg::Antigravity => string_field(payload, "hookEventName"),
+        SourceArg::Windsurf => string_field(payload, "hook_event_name")
+            .or_else(|| string_field(payload, "agent_action_name")),
+        SourceArg::Copilot => string_field(payload, "hook_event_name")
+            .or_else(|| string_field(payload, "trigger")),
+        _ => string_field(payload, "hook_event_name"),
+    }
+}
+
+fn extract_session_id(payload: &serde_json::Value, source_arg: SourceArg) -> Option<String> {
+    match source_arg {
+        SourceArg::Cursor => string_field(payload, "conversation_id")
+            .or_else(|| string_field(payload, "session_id"))
+            .or_else(|| string_field(payload, "generation_id")),
+        SourceArg::Windsurf => string_field(payload, "trajectory_id")
+            .or_else(|| string_field(payload, "session_id"))
+            .or_else(|| string_field(payload, "execution_id")),
+        SourceArg::Copilot | SourceArg::Pi => string_field(payload, "session_id")
+            .or_else(|| string_field(payload, "sessionId")),
+        SourceArg::OpenCode => string_field(payload, "session_id")
+            .or_else(|| string_field(payload, "sessionID"))
+            .or_else(|| string_field(payload, "sessionId")),
+        _ => string_field(payload, "session_id"),
+    }
 }
 
 fn normalize_event(
@@ -124,8 +172,8 @@ fn normalize_event(
         return normalize_antigravity_event(payload, now);
     }
 
-    let event = string_field(payload, "hook_event_name")?;
-    let session_id = string_field(payload, "session_id")?;
+    let event = extract_event_name(payload, source_arg)?;
+    let session_id = extract_session_id(payload, source_arg)?;
     if session_id.is_empty() {
         return None;
     }
@@ -219,6 +267,10 @@ fn normalize_event(
             }
             let canonical_event = match event.as_str() {
                 "UserPromptSubmit" => "UserPromptSubmit",
+                "Notification" => match string_field(payload, "notification_type").as_deref() {
+                    Some("permission_prompt" | "elicitation_dialog" | "idle_prompt") => "Waiting",
+                    _ => return None,
+                },
                 "Stop" => "Stop",
                 "StopFailure" => "StopFailure",
                 "SessionEnd" => "Interrupt",
@@ -232,18 +284,131 @@ fn normalize_event(
                 "explicit:claude".to_string(),
             )
         }
+        SourceArg::Cursor => {
+            let canonical_event = match event.as_str() {
+                "beforeSubmitPrompt" => "UserPromptSubmit",
+                "stop" => match string_field(payload, "status").as_deref() {
+                    Some("aborted") => "Interrupt",
+                    Some("error") => "StopFailure",
+                    _ => "Stop",
+                },
+                _ => return None,
+            };
+            let turn_id = event_turn_id(payload, canonical_event, now);
+            (
+                canonical_event.to_string(),
+                turn_id,
+                "cursor".to_string(),
+                "explicit:cursor".to_string(),
+            )
+        }
+        SourceArg::Windsurf => {
+            let canonical_event = match event.as_str() {
+                "pre_user_prompt" => "UserPromptSubmit",
+                "post_cascade_response" | "post_cascade_response_with_transcript" => "Stop",
+                _ => return None,
+            };
+            let turn_id = event_turn_id(payload, canonical_event, now);
+            (
+                canonical_event.to_string(),
+                turn_id,
+                "windsurf".to_string(),
+                "explicit:windsurf".to_string(),
+            )
+        }
+        SourceArg::GeminiCli => {
+            let canonical_event = match event.as_str() {
+                "BeforeAgent" => "UserPromptSubmit",
+                "AfterAgent" => "Stop",
+                "SessionEnd" => "Interrupt",
+                _ => return None,
+            };
+            let turn_id = event_turn_id(payload, canonical_event, now);
+            (
+                canonical_event.to_string(),
+                turn_id,
+                "gemini-cli".to_string(),
+                "explicit:gemini-cli".to_string(),
+            )
+        }
+        SourceArg::Copilot => {
+            let canonical_event = match event.as_str() {
+                "userPromptSubmitted" => "UserPromptSubmit",
+                "agentStop" | "stop" => "Stop",
+                "sessionEnd" => "Interrupt",
+                _ => return None,
+            };
+            let turn_id = event_turn_id(payload, canonical_event, now);
+            (
+                canonical_event.to_string(),
+                turn_id,
+                "copilot".to_string(),
+                "explicit:copilot".to_string(),
+            )
+        }
+        SourceArg::OpenCode => {
+            let canonical_event = match event.as_str() {
+                "session.busy" | "UserPromptSubmit" => "UserPromptSubmit",
+                "session.idle" | "Stop" => "Stop",
+                "session.error" | "StopFailure" => "StopFailure",
+                _ => return None,
+            };
+            let turn_id = event_turn_id(payload, canonical_event, now);
+            (
+                canonical_event.to_string(),
+                turn_id,
+                "opencode".to_string(),
+                "explicit:opencode".to_string(),
+            )
+        }
+        SourceArg::Pi => {
+            let canonical_event = match event.as_str() {
+                "turn_start" | "UserPromptSubmit" => "UserPromptSubmit",
+                "turn_end" | "Stop" => "Stop",
+                "session_end" | "SessionEnd" => "Interrupt",
+                _ => return None,
+            };
+            let turn_id = event_turn_id(payload, canonical_event, now);
+            (
+                canonical_event.to_string(),
+                turn_id,
+                "pi".to_string(),
+                "explicit:pi".to_string(),
+            )
+        }
         SourceArg::Antigravity => unreachable!(),
     };
 
     let prompt = if event == "TurnStarted" || event == "UserPromptSubmit" {
-        string_field(payload, "prompt").map(|value| excerpt(&value))
+        string_field(payload, "prompt")
+            .or_else(|| {
+                payload
+                    .pointer("/tool_info/user_prompt")
+                    .and_then(|v| v.as_str())
+                    .map(ToString::to_string)
+            })
+            .map(|value| excerpt(&value))
     } else {
         None
     };
+    let cwd = string_field(payload, "cwd").or_else(|| {
+        payload
+            .get("workspace_roots")
+            .and_then(|v| v.as_array())
+            .and_then(|arr| arr.first())
+            .and_then(|v| v.as_str())
+            .map(ToString::to_string)
+    });
     let client_type = string_field(payload, "client_type").or_else(|| match source_arg {
         SourceArg::WorkBuddy => Some("workbuddy_desktop".to_string()),
         SourceArg::Qoder => Some("qoder_desktop".to_string()),
         SourceArg::Claude => Some("claude_code".to_string()),
+        SourceArg::Cursor => Some("cursor_ide".to_string()),
+        SourceArg::Windsurf => Some("windsurf_ide".to_string()),
+        SourceArg::GeminiCli => Some("gemini_cli".to_string()),
+        SourceArg::Copilot => Some("copilot_cli".to_string()),
+        SourceArg::OpenCode => Some("opencode_cli".to_string()),
+        SourceArg::Pi => Some("pi_agent".to_string()),
         _ => None,
     });
     Some(NormalizedEvent {
@@ -253,7 +418,7 @@ fn normalize_event(
         source,
         prompt,
         session_title: string_field(payload, "session_title"),
-        cwd: string_field(payload, "cwd"),
+        cwd,
         client_type,
         evidence,
     })
@@ -951,6 +1116,29 @@ mod tests {
         .unwrap();
         assert_eq!(failed.event, "StopFailure");
 
+        let waiting = normalize_event(
+            &json!({
+                "hook_event_name": "Notification",
+                "session_id": "c-1",
+                "notification_type": "permission_prompt"
+            }),
+            SourceArg::Claude,
+            260,
+        )
+        .unwrap();
+        assert_eq!(waiting.event, "Waiting");
+
+        assert!(normalize_event(
+            &json!({
+                "hook_event_name": "Notification",
+                "session_id": "c-1",
+                "notification_type": "auth_success"
+            }),
+            SourceArg::Claude,
+            270,
+        )
+        .is_none());
+
         let ended = normalize_event(
             &json!({
                 "hook_event_name": "SessionEnd",
@@ -961,5 +1149,107 @@ mod tests {
         )
         .unwrap();
         assert_eq!(ended.event, "Interrupt");
+    }
+
+    #[test]
+    fn cursor_windsurf_and_cli_agents_are_normalized() {
+        let cursor_prompt = normalize_event(
+            &json!({
+                "hook_event_name": "beforeSubmitPrompt",
+                "conversation_id": "cur-1",
+                "prompt": "fix bug",
+                "workspace_roots": ["/tmp/proj"]
+            }),
+            SourceArg::Cursor,
+            100,
+        )
+        .unwrap();
+        assert_eq!(cursor_prompt.event, "UserPromptSubmit");
+        assert_eq!(cursor_prompt.source, "cursor");
+        assert_eq!(cursor_prompt.session_id, "cur-1");
+        assert_eq!(cursor_prompt.cwd.as_deref(), Some("/tmp/proj"));
+
+        let cursor_abort = normalize_event(
+            &json!({
+                "hook_event_name": "stop",
+                "conversation_id": "cur-1",
+                "status": "aborted"
+            }),
+            SourceArg::Cursor,
+            200,
+        )
+        .unwrap();
+        assert_eq!(cursor_abort.event, "Interrupt");
+
+        let windsurf_prompt = normalize_event(
+            &json!({
+                "agent_action_name": "pre_user_prompt",
+                "trajectory_id": "ws-1",
+                "tool_info": { "user_prompt": "hello windsurf" }
+            }),
+            SourceArg::Windsurf,
+            100,
+        )
+        .unwrap();
+        assert_eq!(windsurf_prompt.event, "UserPromptSubmit");
+        assert_eq!(windsurf_prompt.source, "windsurf");
+        assert_eq!(windsurf_prompt.prompt.as_deref(), Some("hello windsurf"));
+
+        let windsurf_stop = normalize_event(
+            &json!({
+                "agent_action_name": "post_cascade_response",
+                "trajectory_id": "ws-1"
+            }),
+            SourceArg::Windsurf,
+            200,
+        )
+        .unwrap();
+        assert_eq!(windsurf_stop.event, "Stop");
+
+        let gemini_start = normalize_event(
+            &json!({ "hook_event_name": "BeforeAgent", "session_id": "g-1", "prompt": "hi" }),
+            SourceArg::GeminiCli,
+            100,
+        )
+        .unwrap();
+        assert_eq!(gemini_start.event, "UserPromptSubmit");
+        assert_eq!(gemini_start.source, "gemini-cli");
+        assert_eq!(
+            normalize_event(
+                &json!({ "hook_event_name": "AfterAgent", "session_id": "g-1" }),
+                SourceArg::GeminiCli,
+                200
+            )
+            .unwrap()
+            .event,
+            "Stop"
+        );
+
+        let copilot = normalize_event(
+            &json!({ "hook_event_name": "agentStop", "sessionId": "cop-1" }),
+            SourceArg::Copilot,
+            200,
+        )
+        .unwrap();
+        assert_eq!(copilot.event, "Stop");
+        assert_eq!(copilot.source, "copilot");
+
+        let opencode = normalize_event(
+            &json!({ "hook_event_name": "session.error", "sessionID": "oc-1" }),
+            SourceArg::OpenCode,
+            200,
+        )
+        .unwrap();
+        assert_eq!(opencode.event, "StopFailure");
+        assert_eq!(opencode.source, "opencode");
+
+        let pi = normalize_event(
+            &json!({ "hook_event_name": "turn_end", "session_id": "pi-1" }),
+            SourceArg::Pi,
+            200,
+        )
+        .unwrap();
+        assert_eq!(pi.event, "Stop");
+        assert_eq!(pi.source, "pi");
     }
 }

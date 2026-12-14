@@ -4,16 +4,17 @@ use crate::store::{SessionView, Store};
 use crate::tray;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 pub fn start(app: AppHandle, store: Store) {
     thread::spawn(move || {
-        let mut ticks = 0u64;
+        let mut sleep_ms = 500u64;
+        let mut last_prune = Instant::now();
         loop {
-            thread::sleep(Duration::from_millis(500));
-            ticks += 1;
-            if ticks % 1200 == 0 {
+            thread::sleep(Duration::from_millis(sleep_ms));
+            if last_prune.elapsed() >= Duration::from_secs(600) {
+                last_prune = Instant::now();
                 let _ = store.prune_seen();
                 let _ = store.prune_handled();
             }
@@ -26,8 +27,10 @@ pub fn start(app: AppHandle, store: Store) {
                 .filter(|(source, _)| sources::kind(source) == SourceKind::Codex)
                 .collect();
             if running.is_empty() && unread.is_empty() {
+                sleep_ms = 2500;
                 continue;
             }
+            sleep_ms = 500;
 
             let Some(path) = paths::codex_state_path() else {
                 continue;

@@ -1,15 +1,23 @@
 use crate::antigravity;
+use crate::claude;
+use crate::copilot;
+use crate::cursor;
+use crate::gemini_cli;
 use crate::hooks_config;
 use crate::kimi_code;
+use crate::opencode;
 use crate::paths;
+use crate::pi;
 use crate::qoder;
 use crate::sources::{self, SourceKind};
 use crate::store::Store;
+use crate::windsurf;
 use crate::workbuddy;
 use rusqlite::{params, Connection, OpenFlags};
 use serde::Serialize;
 use serde_json::Value;
-use std::fs;
+use std::fs::{self, File};
+use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Mutex, OnceLock};
@@ -20,6 +28,21 @@ use tauri::{AppHandle, Emitter};
 const DAY_MS: i64 = 86_400_000;
 const MONTH_MS: i64 = 30 * DAY_MS;
 const ANTIGRAVITY_CACHE_TTL_MS: i64 = 120_000;
+const CODEX_TAIL_BYTES: u64 = 65_536;
+
+#[derive(Default)]
+struct CodexRolloutCache {
+    path: PathBuf,
+    mtime_ns: u128,
+    len: u64,
+    rate_limits: Option<Value>,
+}
+
+static CODEX_ROLLOUT_CACHE: OnceLock<Mutex<Option<CodexRolloutCache>>> = OnceLock::new();
+
+fn codex_rollout_cache() -> &'static Mutex<Option<CodexRolloutCache>> {
+    CODEX_ROLLOUT_CACHE.get_or_init(|| Mutex::new(None))
+}
 
 #[derive(Default)]
 struct AntigravityCache {
@@ -42,6 +65,12 @@ pub struct QuotaWindow {
 }
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
+pub struct QuotaExtraGroup {
+    pub label: String,
+    pub windows: Vec<QuotaWindow>,
+}
+
+#[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct QuotaItem {
     pub source: String,
     pub label: String,
@@ -51,7 +80,7 @@ pub struct QuotaItem {
     pub outer: Option<QuotaWindow>,
     pub usage_label: Option<String>,
     pub detail: Option<String>,
-    pub extra_lines: Vec<String>,
+    pub extra_groups: Vec<QuotaExtraGroup>,
     pub updated_at: i64,
 }
 
@@ -59,6 +88,21 @@ pub fn warm_background(app: AppHandle, store: Store) {
     thread::spawn(move || {
         let _ = list_quotas(Some(&app), &store);
     });
+}
+
+fn usage_counter_placeholder(source: &str, now: i64) -> QuotaItem {
+    QuotaItem {
+        source: source.to_string(),
+        label: sources::label(source).to_string(),
+        brand_color: sources::brand_color(source).to_string(),
+        mode: "usage_counter".to_string(),
+        inner: None,
+        outer: None,
+        usage_label: None,
+        detail: None,
+        extra_groups: Vec::new(),
+        updated_at: now,
+    }
 }
 
 pub fn list_quotas(app: Option<&AppHandle>, store: &Store) -> Vec<QuotaItem> {
@@ -70,26 +114,35 @@ pub fn list_quotas(app: Option<&AppHandle>, store: &Store) -> Vec<QuotaItem> {
         match sources::kind(&source) {
             SourceKind::Codex => {
                 let sessions_dir = paths::codex_home().join("sessions");
-                if let Some(item) = read_codex_quota_in(&sessions_dir, now) {
-                    items.push(item);
-                }
+                items.push(
+                    read_codex_quota_in(&sessions_dir, now)
+                        .unwrap_or_else(|| usage_counter_placeholder(sources::CODEX, now)),
+                );
             }
             SourceKind::Antigravity => {
-                if let Some(item) = cached_antigravity_quota(app, now) {
-                    items.push(item);
-                }
+                items.push(
+                    cached_antigravity_quota(app, now)
+                        .unwrap_or_else(|| usage_counter_placeholder(sources::ANTIGRAVITY, now)),
+                );
             }
             SourceKind::WorkBuddy => {
                 let db_path = paths::workbuddy_home().join("workbuddy.db");
-                let budget = store
-                    .meta_get("quota_budget:workbuddy")
-                    .ok()
-                    .flatten()
-                    .and_then(|value| value.parse::<f64>().ok())
-                    .filter(|value| *value > 0.0);
-                if let Some(item) = read_workbuddy_quota_in(&db_path, budget, now) {
-                    items.push(item);
-                }
+                items.push(
+                    read_workbuddy_quota_in(&db_path, now)
+                        .unwrap_or_else(|| usage_counter_placeholder(sources::WORKBUDDY, now)),
+                );
+            }
+            SourceKind::Qoder
+            | SourceKind::KimiCode
+            | SourceKind::Claude
+            | SourceKind::Cursor
+            | SourceKind::Windsurf
+            | SourceKind::GeminiCli
+            | SourceKind::Copilot
+            | SourceKind::OpenCode
+            | SourceKind::Pi => {
+                let canonical = sources::canonical(&source);
+                items.push(usage_counter_placeholder(canonical, now));
             }
             _ => {}
         }
@@ -149,7 +202,9 @@ fn fetch_antigravity_quota(now: i64) -> Option<QuotaItem> {
 fn resolve_agy_binary() -> Option<PathBuf> {
     let mut candidates = Vec::new();
     if let Some(home) = std::env::var_os("HOME") {
-        candidates.push(PathBuf::from(home).join(".local/bin/agy"));
+        let home = PathBuf::from(home);
+        candidates.push(home.join(".local/bin/agy"));
+        candidates.push(home.join(".gemini/bin/agy"));
     }
     candidates.push(PathBuf::from("/opt/homebrew/bin/agy"));
     candidates.push(PathBuf::from("/usr/local/bin/agy"));
@@ -189,7 +244,7 @@ fn parse_antigravity_usage_json(raw: &str, now: i64) -> Option<QuotaItem> {
 
     let mut inner: Option<QuotaWindow> = None;
     let mut outer: Option<QuotaWindow> = None;
-    let mut extra_lines = Vec::new();
+    let mut extra_groups = Vec::new();
 
     for (idx, group) in groups.iter().enumerate() {
         let group_name = group
@@ -239,8 +294,8 @@ fn parse_antigravity_usage_json(raw: &str, now: i64) -> Option<QuotaItem> {
                 .replace(" and ", " & ")
                 .replace(" models", "")
                 .replace(" Models", "");
-            let mut five_h_part: Option<String> = None;
-            let mut weekly_part: Option<String> = None;
+            let mut five_h_win: Option<QuotaWindow> = None;
+            let mut weekly_win: Option<QuotaWindow> = None;
             for bucket in buckets {
                 let Some(fraction) = bucket.get("remaining_fraction").and_then(Value::as_f64)
                 else {
@@ -251,24 +306,35 @@ fn parse_antigravity_usage_json(raw: &str, now: i64) -> Option<QuotaItem> {
                     .get("reset_time")
                     .and_then(Value::as_str)
                     .and_then(parse_rfc3339_utc_ms);
-                let (pct, resets_at) = match raw_reset {
+                let (remaining_percent, resets_at) = match raw_reset {
                     Some(ts) if ts <= now => (100.0, None),
                     other => ((fraction * 100.0).clamp(0.0, 100.0), other),
                 };
-                let formatted = if let Some(reset_ms) = resets_at {
-                    format!("{:.0}% · {}", pct, format_short_countdown(reset_ms, now))
-                } else {
-                    format!("{:.0}%", pct)
-                };
                 match window {
-                    "5h" => five_h_part = Some(format!("5h {formatted}")),
-                    "weekly" => weekly_part = Some(format!("周 {formatted}")),
+                    "5h" => {
+                        five_h_win = Some(QuotaWindow {
+                            label: "5h".to_string(),
+                            remaining_percent,
+                            resets_at,
+                        });
+                    }
+                    "weekly" => {
+                        weekly_win = Some(QuotaWindow {
+                            label: "周".to_string(),
+                            remaining_percent,
+                            resets_at,
+                        });
+                    }
                     _ => {}
                 }
             }
-            let parts: Vec<String> = [five_h_part, weekly_part].into_iter().flatten().collect();
-            if !parts.is_empty() {
-                extra_lines.push(format!("{short_name}|{}", parts.join(" / ")));
+            let windows: Vec<QuotaWindow> =
+                [five_h_win, weekly_win].into_iter().flatten().collect();
+            if !windows.is_empty() {
+                extra_groups.push(QuotaExtraGroup {
+                    label: short_name,
+                    windows,
+                });
             }
         }
     }
@@ -301,7 +367,7 @@ fn parse_antigravity_usage_json(raw: &str, now: i64) -> Option<QuotaItem> {
         outer,
         usage_label,
         detail: None,
-        extra_lines,
+        extra_groups,
         updated_at: now,
     })
 }
@@ -361,29 +427,12 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
     era * 146_097 + doe - 719_468
 }
 
-fn format_short_countdown(target_ms: i64, now_ms: i64) -> String {
-    let diff = target_ms - now_ms;
-    if diff <= 60_000 {
-        return "<1分".to_string();
-    }
-    let total_minutes = diff / 60_000;
-    let days = total_minutes / (24 * 60);
-    let hours = (total_minutes % (24 * 60)) / 60;
-    let minutes = total_minutes % 60;
-    if days > 0 {
-        format!("{days}天{hours}时")
-    } else if hours > 0 {
-        format!("{hours}时{minutes}分")
-    } else {
-        format!("{minutes}分")
-    }
-}
-
 fn active_sources(store: &Store) -> Vec<String> {
     if let Ok(Some(list)) = store.enabled_sources() {
         return list
             .into_iter()
             .map(|source| sources::canonical(&source).to_string())
+            .filter(|source| is_source_configured(source))
             .collect();
     }
     sources::ALL
@@ -401,6 +450,13 @@ fn is_source_configured(source: &str) -> bool {
         SourceKind::WorkBuddy => workbuddy::configured().map(|(ok, _)| ok).unwrap_or(false),
         SourceKind::Antigravity => antigravity::configured().map(|(ok, _)| ok).unwrap_or(false),
         SourceKind::Qoder => qoder::configured().map(|(ok, _)| ok).unwrap_or(false),
+        SourceKind::Claude => claude::configured().map(|(ok, _)| ok).unwrap_or(false),
+        SourceKind::Cursor => cursor::configured().map(|(ok, _)| ok).unwrap_or(false),
+        SourceKind::Windsurf => windsurf::configured().map(|(ok, _)| ok).unwrap_or(false),
+        SourceKind::GeminiCli => gemini_cli::configured().map(|(ok, _)| ok).unwrap_or(false),
+        SourceKind::Copilot => copilot::configured().map(|(ok, _)| ok).unwrap_or(false),
+        SourceKind::OpenCode => opencode::configured().map(|(ok, _)| ok).unwrap_or(false),
+        SourceKind::Pi => pi::configured().map(|(ok, _)| ok).unwrap_or(false),
         _ => false,
     }
 }
@@ -446,7 +502,55 @@ fn collect_jsonl_files(dir: &Path, out: &mut Vec<(PathBuf, i64)>) {
 }
 
 fn extract_latest_rate_limits(path: &Path) -> Option<Value> {
-    let text = fs::read_to_string(path).ok()?;
+    let meta = fs::metadata(path).ok()?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|time| time.duration_since(UNIX_EPOCH).ok())
+        .map(|duration| duration.as_nanos())
+        .unwrap_or(0);
+    let len = meta.len();
+
+    if mtime_ns > 0 {
+        if let Ok(guard) = codex_rollout_cache().lock() {
+            if let Some(cached) = guard.as_ref() {
+                if cached.path == path && cached.mtime_ns == mtime_ns && cached.len == len {
+                    return cached.rate_limits.clone();
+                }
+            }
+        }
+    }
+
+    let found = read_tail_rate_limits(path, len)
+        .or_else(|| fs::read_to_string(path).ok().and_then(|text| find_rate_limits_in_text(&text)));
+
+    if mtime_ns > 0 {
+        if let Ok(mut guard) = codex_rollout_cache().lock() {
+            *guard = Some(CodexRolloutCache {
+                path: path.to_path_buf(),
+                mtime_ns,
+                len,
+                rate_limits: found.clone(),
+            });
+        }
+    }
+
+    found
+}
+
+fn read_tail_rate_limits(path: &Path, len: u64) -> Option<Value> {
+    if len <= CODEX_TAIL_BYTES {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::End(-(CODEX_TAIL_BYTES as i64))).ok()?;
+    let mut buf = Vec::with_capacity(CODEX_TAIL_BYTES as usize);
+    file.read_to_end(&mut buf).ok()?;
+    let tail = String::from_utf8_lossy(&buf);
+    find_rate_limits_in_text(&tail)
+}
+
+fn find_rate_limits_in_text(text: &str) -> Option<Value> {
     for line in text.lines().rev() {
         if !line.contains("rate_limits") {
             continue;
@@ -540,12 +644,12 @@ fn build_codex_item(rate_limits: &Value, updated_at: i64, now: i64) -> Option<Qu
         outer,
         usage_label,
         detail: None,
-        extra_lines: Vec::new(),
+        extra_groups: Vec::new(),
         updated_at,
     })
 }
 
-fn read_workbuddy_quota_in(db_path: &Path, budget: Option<f64>, now: i64) -> Option<QuotaItem> {
+fn read_workbuddy_quota_in(db_path: &Path, now: i64) -> Option<QuotaItem> {
     if !db_path.is_file() {
         return None;
     }
@@ -597,36 +701,25 @@ fn read_workbuddy_quota_in(db_path: &Path, budget: Option<f64>, now: i64) -> Opt
         return None;
     }
 
-    let (usage_label, detail, used_value) = if total_credits > 0.0 {
+    let (usage_label, detail) = if total_credits > 0.0 {
         (
-            format_credits(total_credits),
-            "30天".to_string(),
-            total_credits,
+            format_credits_number(total_credits),
+            "credits_30d".to_string(),
         )
     } else {
-        (
-            format_tokens(tokens_24h),
-            "24h".to_string(),
-            tokens_24h as f64,
-        )
+        (format_tokens(tokens_24h), "tokens_24h".to_string())
     };
 
-    let limit = budget?;
-    let remaining = ((limit - used_value) / limit * 100.0).clamp(0.0, 100.0);
     Some(QuotaItem {
         source: sources::WORKBUDDY.to_string(),
         label: sources::label(sources::WORKBUDDY).to_string(),
         brand_color: sources::brand_color(sources::WORKBUDDY).to_string(),
-        mode: "single_ring".to_string(),
+        mode: "usage_counter".to_string(),
         inner: None,
-        outer: Some(QuotaWindow {
-            label: "额度".to_string(),
-            remaining_percent: remaining,
-            resets_at: None,
-        }),
+        outer: None,
         usage_label: Some(usage_label),
         detail: Some(detail),
-        extra_lines: Vec::new(),
+        extra_groups: Vec::new(),
         updated_at: latest_at,
     })
 }
@@ -641,11 +734,11 @@ fn sum_credit_json(raw: &str) -> f64 {
         .sum()
 }
 
-fn format_credits(credits: f64) -> String {
+fn format_credits_number(credits: f64) -> String {
     if (credits - credits.round()).abs() < 0.05 {
-        format!("{:.0} 积分", credits)
+        format!("{:.0}", credits)
     } else {
-        format!("{:.1} 积分", credits)
+        format!("{:.1}", credits)
     }
 }
 
@@ -736,19 +829,20 @@ mod tests {
             params![now - 1_000],
         )
         .unwrap();
-        assert!(read_workbuddy_quota_in(&db_path, None, now).is_none());
+        let token_only = read_workbuddy_quota_in(&db_path, now).unwrap();
+        assert_eq!(token_only.mode, "usage_counter");
+        assert_eq!(token_only.usage_label.as_deref(), Some("223k"));
+        assert_eq!(token_only.detail.as_deref(), Some("tokens_24h"));
 
         conn.execute(
             "INSERT INTO session_usage VALUES ('s2', 10000, 960000, ?1, '{\"a\":12.5}')",
             params![now - 500],
         )
         .unwrap();
-        assert!(read_workbuddy_quota_in(&db_path, None, now).is_none());
-
-        let budgeted = read_workbuddy_quota_in(&db_path, Some(50.0), now).unwrap();
-        assert_eq!(budgeted.mode, "single_ring");
-        assert_eq!(budgeted.usage_label.as_deref(), Some("12.5 积分"));
-        assert!((budgeted.outer.unwrap().remaining_percent - 75.0).abs() < 0.01);
+        let credits = read_workbuddy_quota_in(&db_path, now).unwrap();
+        assert_eq!(credits.mode, "usage_counter");
+        assert_eq!(credits.usage_label.as_deref(), Some("12.5"));
+        assert_eq!(credits.detail.as_deref(), Some("credits_30d"));
 
         drop(conn);
         let _ = fs::remove_file(&db_path);
@@ -804,8 +898,16 @@ mod tests {
         let outer = item.outer.unwrap();
         assert_eq!(outer.label, "周");
         assert!((outer.remaining_percent - 93.77).abs() < 0.1);
-        assert_eq!(item.extra_lines.len(), 1);
-        assert!(item.extra_lines[0].contains("Claude & GPT|"));
-        assert!(item.extra_lines[0].contains("周 50%"));
+        assert_eq!(item.extra_groups.len(), 1);
+        assert_eq!(item.extra_groups[0].label, "Claude & GPT");
+        assert_eq!(item.extra_groups[0].windows.len(), 2);
+        assert_eq!(item.extra_groups[0].windows[0].label, "5h");
+        assert!((item.extra_groups[0].windows[0].remaining_percent - 100.0).abs() < 0.1);
+        assert_eq!(item.extra_groups[0].windows[1].label, "周");
+        assert!((item.extra_groups[0].windows[1].remaining_percent - 50.0).abs() < 0.1);
+        assert_eq!(
+            item.extra_groups[0].windows[1].resets_at,
+            parse_rfc3339_utc_ms("2026-12-15T05:57:07Z")
+        );
     }
 }

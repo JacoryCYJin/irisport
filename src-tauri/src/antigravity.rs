@@ -1,11 +1,8 @@
+use crate::hook_json::{self, MARKER};
 use crate::paths;
 use serde_json::{json, Value};
-use std::fs;
-use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
 
-const MARKER: &str = "irisport-hook.sh";
 const HOOK_NAME: &str = "irisport";
 const EVENTS: [&str; 2] = ["PreInvocation", "Stop"];
 
@@ -23,26 +20,8 @@ pub fn uninstall() -> Result<usize, String> {
 
 pub fn uses_current_wrapper() -> Result<bool, String> {
     let expected = paths::hook_wrapper().display().to_string();
-    Ok(value_uses_wrapper(&load(&config_path())?, &expected))
-}
-
-fn value_uses_wrapper(value: &Value, expected: &str) -> bool {
-    match value {
-        Value::Object(object) => object.iter().all(|(key, value)| {
-            if key == "command" {
-                value
-                    .as_str()
-                    .map(|command| !command.contains(MARKER) || command.contains(expected))
-                    .unwrap_or(true)
-            } else {
-                value_uses_wrapper(value, expected)
-            }
-        }),
-        Value::Array(array) => array
-            .iter()
-            .all(|value| value_uses_wrapper(value, expected)),
-        _ => true,
-    }
+    let root = hook_json::load_json(&config_path(), "Antigravity hooks.json")?;
+    Ok(hook_json::value_uses_wrapper(&root, &expected))
 }
 
 pub fn expected_entries() -> usize {
@@ -55,12 +34,10 @@ pub fn configured() -> Result<(bool, usize), String> {
 
 fn install_at(path: &Path, command: &str) -> Result<(), String> {
     let exists = path.exists();
-    let mode = file_mode(path)?;
-    let mut root = load(path)?;
+    let mode = hook_json::file_mode(path)?;
+    let mut root = hook_json::load_json(path, "Antigravity hooks.json")?;
     if exists {
-        let backup = path.with_file_name(format!("hooks.json.irisport-backup-{}", now_secs()));
-        fs::copy(path, backup)
-            .map_err(|error| format!("备份 Antigravity hooks.json 失败: {error}"))?;
+        hook_json::backup_file(path, "hooks.json", "Antigravity hooks.json")?;
     }
 
     let object = root
@@ -81,7 +58,7 @@ fn install_at(path: &Path, command: &str) -> Result<(), String> {
         let handlers = entry
             .as_array_mut()
             .ok_or_else(|| format!("Antigravity {HOOK_NAME}.{event} 不是数组"))?;
-        if count_marker(handlers) > 0 {
+        if hook_json::count_handler_markers(handlers) > 0 {
             continue;
         }
         handlers.push(json!({
@@ -93,7 +70,7 @@ fn install_at(path: &Path, command: &str) -> Result<(), String> {
     }
 
     if added > 0 {
-        write_atomic(path, &root, mode)?;
+        hook_json::write_atomic(path, &root, mode, "hooks")?;
     }
     Ok(())
 }
@@ -102,8 +79,8 @@ fn uninstall_at(path: &Path) -> Result<usize, String> {
     if !path.exists() {
         return Ok(0);
     }
-    let mode = file_mode(path)?;
-    let mut root = load(path)?;
+    let mode = hook_json::file_mode(path)?;
+    let mut root = hook_json::load_json(path, "Antigravity hooks.json")?;
     let Some(object) = root.as_object_mut() else {
         return Err("Antigravity hooks.json 顶层不是对象".to_string());
     };
@@ -142,13 +119,13 @@ fn uninstall_at(path: &Path) -> Result<usize, String> {
     }
 
     if removed > 0 {
-        write_atomic(path, &root, mode)?;
+        hook_json::write_atomic(path, &root, mode, "hooks")?;
     }
     Ok(removed)
 }
 
 fn configured_at(path: &Path) -> Result<(bool, usize), String> {
-    let root = load(path)?;
+    let root = hook_json::load_json(path, "Antigravity hooks.json")?;
     let Some(object) = root.as_object() else {
         return Ok((false, 0));
     };
@@ -164,7 +141,7 @@ fn configured_at(path: &Path) -> Result<(bool, usize), String> {
                 continue;
             }
             if let Some(handlers) = spec_obj.get(event).and_then(Value::as_array) {
-                event_count += count_marker(handlers);
+                event_count += hook_json::count_handler_markers(handlers);
             }
         }
         entries += event_count;
@@ -175,73 +152,16 @@ fn configured_at(path: &Path) -> Result<(bool, usize), String> {
     Ok((matched_events == EVENTS.len(), entries))
 }
 
-fn count_marker(handlers: &[Value]) -> usize {
-    handlers
-        .iter()
-        .filter(|handler| {
-            handler
-                .get("command")
-                .and_then(|value| value.as_str())
-                .map(|command| command.contains(MARKER))
-                .unwrap_or(false)
-        })
-        .count()
-}
-
-fn load(path: &Path) -> Result<Value, String> {
-    if !path.exists() {
-        return Ok(json!({}));
-    }
-    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
-    if text.trim().is_empty() {
-        return Ok(json!({}));
-    }
-    let value: Value = serde_json::from_str(&text)
-        .map_err(|error| format!("Antigravity hooks.json 不是合法 JSON，已拒绝修改: {error}"))?;
-    if !value.is_object() {
-        return Err("Antigravity hooks.json 顶层不是对象".to_string());
-    }
-    Ok(value)
-}
-
-fn file_mode(path: &Path) -> Result<u32, String> {
-    if !path.exists() {
-        return Ok(0o600);
-    }
-    fs::metadata(path)
-        .map(|meta| meta.permissions().mode() & 0o777)
-        .map_err(|error| error.to_string())
-}
-
-fn write_atomic(path: &Path, value: &Value, mode: u32) -> Result<(), String> {
-    let text = serde_json::to_string_pretty(value).map_err(|error| error.to_string())?;
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
-    let temp = path.with_file_name(format!(".hooks-{}.json.tmp", std::process::id()));
-    fs::write(&temp, format!("{text}\n")).map_err(|error| error.to_string())?;
-    fs::set_permissions(&temp, fs::Permissions::from_mode(mode))
-        .map_err(|error| error.to_string())?;
-    fs::rename(&temp, path).map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn now_secs() -> u64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
 
     fn temp_path(name: &str) -> PathBuf {
         std::env::temp_dir().join(format!(
             "irisport-antigravity-{name}-{}-{}.json",
             std::process::id(),
-            now_secs()
+            hook_json::now_secs()
         ))
     }
 
@@ -288,8 +208,14 @@ mod tests {
                 "Stop": [{"type": "command", "command": "/old/irisport-hook.sh --source antigravity"}]
             }
         });
-        assert!(!value_uses_wrapper(&root, "/current/irisport-hook.sh"));
-        assert!(value_uses_wrapper(&root, "/old/irisport-hook.sh"));
+        assert!(!hook_json::value_uses_wrapper(
+            &root,
+            "/current/irisport-hook.sh"
+        ));
+        assert!(hook_json::value_uses_wrapper(
+            &root,
+            "/old/irisport-hook.sh"
+        ));
     }
 
     #[test]

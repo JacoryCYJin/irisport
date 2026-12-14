@@ -134,6 +134,66 @@ pub fn claude_home() -> PathBuf {
     }
 }
 
+pub fn cursor_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("CURSOR_HOME") {
+        return PathBuf::from(home);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".cursor"),
+        None => PathBuf::from(".cursor"),
+    }
+}
+
+pub fn windsurf_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("WINDSURF_HOME") {
+        return PathBuf::from(home);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".codeium/windsurf"),
+        None => PathBuf::from(".codeium/windsurf"),
+    }
+}
+
+pub fn gemini_cli_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("GEMINI_CLI_HOME") {
+        return PathBuf::from(home);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".gemini"),
+        None => PathBuf::from(".gemini"),
+    }
+}
+
+pub fn copilot_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("COPILOT_HOME") {
+        return PathBuf::from(home);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".copilot"),
+        None => PathBuf::from(".copilot"),
+    }
+}
+
+pub fn opencode_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("OPENCODE_HOME") {
+        return PathBuf::from(home);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".config/opencode"),
+        None => PathBuf::from(".config/opencode"),
+    }
+}
+
+pub fn pi_home() -> PathBuf {
+    if let Some(home) = std::env::var_os("PI_CODING_AGENT_DIR") {
+        return PathBuf::from(home);
+    }
+    match std::env::var_os("HOME") {
+        Some(home) => PathBuf::from(home).join(".pi/agent"),
+        None => PathBuf::from(".pi/agent"),
+    }
+}
+
 pub fn qoder_config_path() -> PathBuf {
     qoder_home().join("settings.json")
 }

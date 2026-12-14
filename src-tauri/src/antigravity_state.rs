@@ -3,13 +3,23 @@ use crate::sources;
 use crate::store::{SessionView, Store};
 use crate::tray;
 use rusqlite::{params, Connection, OpenFlags, OptionalExtension};
+use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 const STALE_RUNNING_GRACE_MS: i64 = 10_000;
+const PBTXT_CACHE_MAX_ENTRIES: usize = 512;
+
+static PBTXT_VIEW_CACHE: OnceLock<Mutex<HashMap<PathBuf, (u128, u64, Option<i64>)>>> =
+    OnceLock::new();
+
+fn pbtxt_view_cache() -> &'static Mutex<HashMap<PathBuf, (u128, u64, Option<i64>)>> {
+    PBTXT_VIEW_CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
 
 #[derive(Debug, PartialEq, Eq)]
 enum ExternalSummary {
@@ -23,35 +33,50 @@ enum ExternalSummary {
 }
 
 pub fn start(app: AppHandle, store: Store) {
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(500));
+    thread::spawn(move || {
+        let mut sleep_ms = 500u64;
+        loop {
+            thread::sleep(Duration::from_millis(sleep_ms));
 
-        let frontmost_is_host = is_antigravity_host_bundle(frontmost_bundle_id().as_deref());
-        let (changed, completed) = reconcile_sessions_with_focus(
-            &store,
-            &paths::antigravity_home(),
-            now_ms(),
-            frontmost_is_host,
-        );
-
-        for view in completed {
-            let _ = app.emit("task-completed", &view);
-        }
-
-        if changed {
-            let _ = store.prune_seen();
-            let _ = store.prune_handled();
-            if let Ok(count) = store.count_unread() {
-                tray::set_count(&app, count);
+            let sessions = store.antigravity_sync_sessions().unwrap_or_default();
+            if sessions.is_empty() {
+                sleep_ms = 2500;
+                continue;
             }
-            let _ = app.emit("sessions-updated", ());
+            sleep_ms = 500;
+
+            let frontmost_is_host = is_antigravity_host_bundle(frontmost_bundle_id().as_deref());
+            let (changed, completed, waiting) = reconcile_sessions_list(
+                &store,
+                &paths::antigravity_home(),
+                now_ms(),
+                frontmost_is_host,
+                sessions,
+            );
+
+            for view in completed {
+                let _ = app.emit("task-completed", &view);
+            }
+            for view in waiting {
+                let _ = app.emit("task-waiting", &view);
+            }
+
+            if changed {
+                let _ = store.prune_seen();
+                let _ = store.prune_handled();
+                if let Ok(count) = store.count_unread() {
+                    tray::set_count(&app, count);
+                }
+                let _ = app.emit("sessions-updated", ());
+            }
         }
     });
 }
 
 #[allow(dead_code)]
 fn reconcile_sessions(store: &Store, home: &Path, now: i64) -> (bool, Vec<SessionView>) {
-    reconcile_sessions_with_focus(store, home, now, false)
+    let (changed, completed, _) = reconcile_sessions_with_focus(store, home, now, false);
+    (changed, completed)
 }
 
 fn reconcile_sessions_with_focus(
@@ -59,13 +84,23 @@ fn reconcile_sessions_with_focus(
     home: &Path,
     now: i64,
     frontmost_is_host: bool,
-) -> (bool, Vec<SessionView>) {
+) -> (bool, Vec<SessionView>, Vec<SessionView>) {
     let Ok(sessions) = store.antigravity_sync_sessions() else {
-        return (false, Vec::new());
+        return (false, Vec::new(), Vec::new());
     };
     if sessions.is_empty() {
-        return (false, Vec::new());
+        return (false, Vec::new(), Vec::new());
     }
+    reconcile_sessions_list(store, home, now, frontmost_is_host, sessions)
+}
+
+fn reconcile_sessions_list(
+    store: &Store,
+    home: &Path,
+    now: i64,
+    frontmost_is_host: bool,
+    sessions: Vec<(String, bool, i64, i64)>,
+) -> (bool, Vec<SessionView>, Vec<SessionView>) {
 
     let summaries_db = home.join("conversation_summaries.db");
     let annotations_dir = home.join("annotations");
@@ -74,6 +109,7 @@ fn reconcile_sessions_with_focus(
     let mut to_remove = Vec::new();
     let mut unread = Vec::new();
     let mut completed = Vec::new();
+    let mut waiting = Vec::new();
     let mut changed = false;
 
     for (session_id, pending, started_at, result_at) in sessions {
@@ -100,6 +136,20 @@ fn reconcile_sessions_with_focus(
                     if killed || is_terminal_error_or_cancel_status(&status) {
                         if store
                             .mark_interrupted_session(sources::ANTIGRAVITY, &session_id, now)
+                            .unwrap_or(false)
+                        {
+                            changed = true;
+                        }
+                    } else if is_waiting_status(&status) {
+                        if let Ok(Some(view)) =
+                            store.set_session_waiting(sources::ANTIGRAVITY, &session_id, now)
+                        {
+                            changed = true;
+                            waiting.push(view);
+                        }
+                    } else if status == "CASCADE_RUN_STATUS_RUNNING" {
+                        if store
+                            .resume_waiting_session(sources::ANTIGRAVITY, &session_id, now)
                             .unwrap_or(false)
                         {
                             changed = true;
@@ -142,7 +192,7 @@ fn reconcile_sessions_with_focus(
         }
     }
 
-    (changed, completed)
+    (changed, completed, waiting)
 }
 
 pub fn is_child_conversation(session_id: &str) -> bool {
@@ -218,6 +268,14 @@ fn inspect_conversation(db_path: &Path, session_id: &str) -> Option<ExternalSumm
     }
 }
 
+fn is_waiting_status(status: &str) -> bool {
+    let upper = status.to_ascii_uppercase();
+    upper.contains("WAIT")
+        || upper.contains("CONFIRM")
+        || upper.contains("APPROV")
+        || upper.contains("INPUT")
+}
+
 fn is_terminal_error_or_cancel_status(status: &str) -> bool {
     let upper = status.to_ascii_uppercase();
     upper.contains("ERROR") || upper.contains("FAILED") || upper.contains("CANCEL")
@@ -240,8 +298,38 @@ fn frontmost_bundle_id() -> Option<String> {
 fn is_antigravity_host_bundle(bundle_id: Option<&str>) -> bool {
     matches!(
         bundle_id,
-        Some("com.google.antigravity" | "com.microsoft.VSCode")
+        Some(
+            "com.google.antigravity"
+                | "com.microsoft.VSCode"
+                | "com.microsoft.VSCodeInsiders"
+        )
     )
+}
+
+fn cached_pbtxt_view_ms(path: &Path, mtime_ns: u128, len: u64) -> Option<i64> {
+    if mtime_ns > 0 {
+        if let Ok(guard) = pbtxt_view_cache().lock() {
+            if let Some((cached_mtime, cached_len, cached_view)) = guard.get(path) {
+                if *cached_mtime == mtime_ns && *cached_len == len {
+                    return *cached_view;
+                }
+            }
+        }
+    }
+
+    let text = fs::read_to_string(path).ok()?;
+    let view_ms = parse_last_user_view_time_ms(&text);
+
+    if mtime_ns > 0 {
+        if let Ok(mut guard) = pbtxt_view_cache().lock() {
+            if guard.len() > PBTXT_CACHE_MAX_ENTRIES {
+                guard.clear();
+            }
+            guard.insert(path.to_path_buf(), (mtime_ns, len, view_ms));
+        }
+    }
+
+    view_ms
 }
 
 fn latest_viewed_session_id(annotations_dir: &Path) -> Option<String> {
@@ -255,10 +343,15 @@ fn latest_viewed_session_id(annotations_dir: &Path) -> Option<String> {
         let Some(session_id) = path.file_stem().and_then(|stem| stem.to_str()) else {
             continue;
         };
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let Some(view_ms) = parse_last_user_view_time_ms(&text) else {
+        let meta = entry.metadata().ok();
+        let mtime_ns = meta
+            .as_ref()
+            .and_then(|m| m.modified().ok())
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let len = meta.as_ref().map(|m| m.len()).unwrap_or(0);
+        let Some(view_ms) = cached_pbtxt_view_ms(&path, mtime_ns, len) else {
             continue;
         };
         if best
@@ -663,6 +756,47 @@ mod tests {
         assert!(changed);
         assert!(completed.is_empty());
         assert!(store.list_sessions().unwrap().is_empty());
+
+        let _ = fs::remove_file(db_path);
+        let _ = fs::remove_dir_all(&home);
+    }
+
+    #[test]
+    fn waiting_status_transitions_to_waiting_and_resumes_on_running() {
+        let (store, db_path) = store("waiting-status");
+        let home = std::env::temp_dir().join(format!(
+            "irisport-antigravity-wait-home-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&home);
+        fs::create_dir_all(home.join("annotations")).unwrap();
+        let conn = setup_summaries_db(&home.join("conversation_summaries.db"));
+        conn.execute_batch(
+            "INSERT INTO conversation_summaries VALUES ('w1', '', 0, 'CASCADE_RUN_STATUS_WAITING_FOR_USER', 0, 0);",
+        )
+        .unwrap();
+
+        store.apply(&start("w1", "p1", 1_000)).unwrap();
+        assert_eq!(store.count_unread().unwrap(), 0);
+
+        let (changed, _, waiting) = reconcile_sessions_with_focus(&store, &home, 20_000, false);
+        assert!(changed);
+        assert_eq!(waiting.len(), 1);
+        assert_eq!(waiting[0].state, "waiting");
+        assert_eq!(store.count_unread().unwrap(), 1);
+
+        conn.execute(
+            "UPDATE conversation_summaries SET status = 'CASCADE_RUN_STATUS_RUNNING' WHERE conversation_id = 'w1'",
+            [],
+        )
+        .unwrap();
+        drop(conn);
+
+        let (changed, _, waiting2) = reconcile_sessions_with_focus(&store, &home, 21_000, false);
+        assert!(changed);
+        assert!(waiting2.is_empty());
+        assert_eq!(store.list_sessions().unwrap()[0].state, "running");
+        assert_eq!(store.count_unread().unwrap(), 0);
 
         let _ = fs::remove_file(db_path);
         let _ = fs::remove_dir_all(&home);

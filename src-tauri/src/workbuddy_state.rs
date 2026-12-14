@@ -8,13 +8,17 @@ use std::time::Duration;
 use tauri::{AppHandle, Emitter};
 
 pub fn start(app: AppHandle, store: Store) {
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(500));
+    thread::spawn(move || {
+        let mut sleep_ms = 500u64;
+        loop {
+            thread::sleep(Duration::from_millis(sleep_ms));
 
-        let sessions = store.workbuddy_sync_sessions().unwrap_or_default();
-        if sessions.is_empty() {
-            continue;
-        }
+            let sessions = store.workbuddy_sync_sessions().unwrap_or_default();
+            if sessions.is_empty() {
+                sleep_ms = 2500;
+                continue;
+            }
+            sleep_ms = 500;
 
         let path = paths::workbuddy_home().join("workbuddy.db");
         if !path.is_file() {
@@ -68,6 +72,7 @@ pub fn start(app: AppHandle, store: Store) {
                 tray::set_count(&app, count);
             }
             let _ = app.emit("sessions-updated", ());
+        }
         }
     });
 }

@@ -1,14 +1,20 @@
 use crate::antigravity;
 use crate::claude;
+use crate::copilot;
+use crate::cursor;
+use crate::gemini_cli;
 use crate::hooks_config;
 use crate::kimi_code;
+use crate::opencode;
 use crate::panel;
 use crate::paths;
+use crate::pi;
 use crate::qoder;
 use crate::quota;
 use crate::sources::{self, ReadSignal, SourceKind};
 use crate::store::{SessionView, Store};
 use crate::tray;
+use crate::windsurf;
 use crate::workbuddy;
 use serde::Serialize;
 use std::fs;
@@ -54,7 +60,20 @@ pub struct PreferencesView {
     notifications_enabled: bool,
     notification_sound: bool,
     show_excerpt_in_notification: bool,
+    compact_panel: bool,
+    global_shortcut_enabled: bool,
+    dnd_enabled: bool,
     theme: String,
+    locale: String,
+    quota_hover_mode: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct UpdateCheckView {
+    pub current_version: String,
+    pub latest_version: Option<String>,
+    pub has_update: bool,
+    pub release_url: String,
 }
 
 #[derive(Serialize)]
@@ -70,6 +89,7 @@ pub fn list_sessions(store: State<Store>) -> Result<Vec<SessionView>, String> {
 
 #[tauri::command]
 pub fn open_session(
+    app: AppHandle,
     store: State<Store>,
     source: String,
     session_id: String,
@@ -96,13 +116,56 @@ pub fn open_session(
                 .ok_or_else(|| "缺少 Codex 会话地址".to_string())?;
             run_open(Command::new("/usr/bin/open").arg(&url))
         }
+        SourceKind::KimiCode => run_open(Command::new("/usr/bin/open").args(["-a", "Kimi Code"])),
+        SourceKind::WorkBuddy => run_open(Command::new("/usr/bin/open").args(["-a", "WorkBuddy"])),
+        SourceKind::Antigravity => {
+            let app_name = resolve_antigravity_host_app();
+            run_open(Command::new("/usr/bin/open").args(["-a", app_name]))
+        }
+        SourceKind::Qoder => {
+            let app_name = if Path::new("/Applications/Qoder CN.app").exists() {
+                "Qoder CN"
+            } else {
+                "Qoder"
+            };
+            run_open(Command::new("/usr/bin/open").args(["-a", app_name]))
+        }
+        SourceKind::Claude => run_open(Command::new("/usr/bin/open").args(["-a", "Claude"])),
+        SourceKind::Cursor => run_open(Command::new("/usr/bin/open").args(["-a", "Cursor"])),
+        SourceKind::Windsurf => run_open(Command::new("/usr/bin/open").args(["-a", "Windsurf"])),
         _ => OpenResultView {
             ok: false,
             message: Some("该来源暂不支持打开结果".to_string()),
         },
     };
 
+    if result.ok {
+        panel::hide(&app);
+    }
+
     Ok(result)
+}
+
+fn resolve_antigravity_host_app() -> &'static str {
+    if let Ok(output) = Command::new("/bin/ps").args(["-ww", "-axo", "command="]).output() {
+        if output.status.success() {
+            let text = String::from_utf8_lossy(&output.stdout);
+            if text.contains("/Applications/Antigravity.app/") {
+                return "Antigravity";
+            }
+            if text.contains("/Applications/Visual Studio Code - Insiders.app/") {
+                return "Visual Studio Code - Insiders";
+            }
+            if text.contains("/Applications/Visual Studio Code.app/") {
+                return "Visual Studio Code";
+            }
+        }
+    }
+    if Path::new("/Applications/Antigravity.app").exists() {
+        "Antigravity"
+    } else {
+        "Visual Studio Code"
+    }
 }
 
 #[tauri::command]
@@ -114,6 +177,18 @@ pub fn dismiss_session(
 ) -> Result<bool, String> {
     let dismissed = store.dismiss_session(&source, &session_id)?;
     if dismissed {
+        if let Ok(count) = store.count_unread() {
+            tray::set_count(&app, count);
+        }
+        let _ = app.emit("sessions-updated", ());
+    }
+    Ok(dismissed)
+}
+
+#[tauri::command]
+pub fn dismiss_all_sessions(app: AppHandle, store: State<Store>) -> Result<usize, String> {
+    let dismissed = store.dismiss_all_sessions()?;
+    if dismissed > 0 {
         if let Ok(count) = store.count_unread() {
             tray::set_count(&app, count);
         }
@@ -141,6 +216,12 @@ pub fn install_source(
         SourceKind::Antigravity => antigravity::install(&command)?,
         SourceKind::Qoder => qoder::install(&command)?,
         SourceKind::Claude => claude::install(&command)?,
+        SourceKind::Cursor => cursor::install(&command)?,
+        SourceKind::Windsurf => windsurf::install(&command)?,
+        SourceKind::GeminiCli => gemini_cli::install(&command)?,
+        SourceKind::Copilot => copilot::install(&command)?,
+        SourceKind::OpenCode => opencode::install(&command)?,
+        SourceKind::Pi => pi::install(&command)?,
         _ => return Err("该来源不支持自动连接".to_string()),
     }
     if let Some(mut list) = store.enabled_sources()? {
@@ -181,6 +262,24 @@ pub fn uninstall_source(
         }
         SourceKind::Claude => {
             claude::uninstall()?;
+        }
+        SourceKind::Cursor => {
+            cursor::uninstall()?;
+        }
+        SourceKind::Windsurf => {
+            windsurf::uninstall()?;
+        }
+        SourceKind::GeminiCli => {
+            gemini_cli::uninstall()?;
+        }
+        SourceKind::Copilot => {
+            copilot::uninstall()?;
+        }
+        SourceKind::OpenCode => {
+            opencode::uninstall()?;
+        }
+        SourceKind::Pi => {
+            pi::uninstall()?;
         }
         _ => return Err("该来源不支持断开连接".to_string()),
     }
@@ -236,6 +335,24 @@ pub fn disable_source(
         SourceKind::Claude => {
             let _ = claude::uninstall();
         }
+        SourceKind::Cursor => {
+            let _ = cursor::uninstall();
+        }
+        SourceKind::Windsurf => {
+            let _ = windsurf::uninstall();
+        }
+        SourceKind::GeminiCli => {
+            let _ = gemini_cli::uninstall();
+        }
+        SourceKind::Copilot => {
+            let _ = copilot::uninstall();
+        }
+        SourceKind::OpenCode => {
+            let _ = opencode::uninstall();
+        }
+        SourceKind::Pi => {
+            let _ = pi::uninstall();
+        }
         _ => return Err("该来源不支持移除".to_string()),
     }
     let mut list = match store.enabled_sources()? {
@@ -288,6 +405,31 @@ pub fn apply_theme(app: &AppHandle, theme: &str) {
     }
 }
 
+pub fn saved_locale(store: &Store) -> String {
+    match store
+        .meta_get("locale")
+        .ok()
+        .flatten()
+        .as_deref()
+    {
+        Some("zh-TW") => "zh-TW".to_string(),
+        Some("en-US") => "en-US".to_string(),
+        _ => "zh-CN".to_string(),
+    }
+}
+
+pub fn saved_quota_hover_mode(store: &Store) -> String {
+    match store
+        .meta_get("quota_hover_mode")
+        .ok()
+        .flatten()
+        .as_deref()
+    {
+        Some("popover") => "popover".to_string(),
+        _ => "inline".to_string(),
+    }
+}
+
 #[tauri::command]
 pub fn preferences(store: State<Store>) -> PreferencesView {
     PreferencesView {
@@ -295,8 +437,34 @@ pub fn preferences(store: State<Store>) -> PreferencesView {
         notifications_enabled: store.preference_bool("notifications_enabled", false),
         notification_sound: store.preference_bool("notification_sound", false),
         show_excerpt_in_notification: store.preference_bool("show_excerpt_in_notification", true),
+        compact_panel: store.preference_bool("compact_panel", false),
+        global_shortcut_enabled: store.preference_bool("global_shortcut_enabled", true),
+        dnd_enabled: store.preference_bool("dnd_enabled", false),
         theme: saved_theme(&store),
+        locale: saved_locale(&store),
+        quota_hover_mode: saved_quota_hover_mode(&store),
     }
+}
+
+#[tauri::command]
+pub fn set_quota_hover_mode(app: AppHandle, store: State<Store>, mode: String) -> Result<(), String> {
+    if !matches!(mode.as_str(), "inline" | "popover") {
+        return Err("未知悬停展示模式".to_string());
+    }
+    store.meta_set("quota_hover_mode", &mode)?;
+    let _ = app.emit("preferences-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_locale(app: AppHandle, store: State<Store>, locale: String) -> Result<(), String> {
+    if !matches!(locale.as_str(), "zh-CN" | "zh-TW" | "en-US") {
+        return Err("未知界面语言".to_string());
+    }
+    store.meta_set("locale", &locale)?;
+    tray::rebuild_menu(&app);
+    let _ = app.emit("preferences-updated", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -310,6 +478,24 @@ pub fn set_theme(app: AppHandle, store: State<Store>, theme: String) -> Result<(
     Ok(())
 }
 
+pub fn sync_global_shortcut(app: &AppHandle, enabled: bool) {
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        use tauri_plugin_global_shortcut::{Code, GlobalShortcutExt, Modifiers, Shortcut};
+        let shortcut = Shortcut::new(Some(Modifiers::ALT), Code::KeyI);
+        let manager = app.global_shortcut();
+        if enabled {
+            if !manager.is_registered(shortcut) {
+                if let Err(error) = manager.register(shortcut) {
+                    eprintln!("irisport: 注册全局快捷键 Option+I 失败: {error}");
+                }
+            }
+        } else if manager.is_registered(shortcut) {
+            let _ = manager.unregister(shortcut);
+        }
+    }
+}
+
 #[tauri::command]
 pub fn set_preference(
     app: AppHandle,
@@ -317,21 +503,139 @@ pub fn set_preference(
     key: String,
     value: bool,
 ) -> Result<(), String> {
-    const KEYS: [&str; 4] = [
+    const KEYS: [&str; 7] = [
         "show_unread_count",
         "notifications_enabled",
         "notification_sound",
         "show_excerpt_in_notification",
+        "compact_panel",
+        "global_shortcut_enabled",
+        "dnd_enabled",
     ];
     if !KEYS.contains(&key.as_str()) {
         return Err("未知偏好设置".to_string());
     }
     store.meta_set(&key, if value { "true" } else { "false" })?;
-    if key == "show_unread_count" {
-        tray::refresh(&app);
+    match key.as_str() {
+        "show_unread_count" => tray::refresh(&app),
+        "dnd_enabled" => tray::rebuild_menu(&app),
+        "global_shortcut_enabled" => sync_global_shortcut(&app, value),
+        _ => {}
     }
     let _ = app.emit("preferences-updated", ());
     Ok(())
+}
+
+const REPO_RELEASES_URL: &str = "https://github.com/JacoryCYJin/irisport/releases";
+const REPO_RELEASES_API: &str = "https://api.github.com/repos/JacoryCYJin/irisport/releases/latest";
+
+fn parse_semver_tuple(raw: &str) -> Option<(u64, u64, u64)> {
+    let trimmed = raw.trim().trim_start_matches(['v', 'V']);
+    let core = trimmed.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major: u64 = parts.next()?.parse().ok()?;
+    let minor: u64 = parts.next().unwrap_or("0").parse().ok()?;
+    let patch: u64 = parts.next().unwrap_or("0").parse().ok()?;
+    Some((major, minor, patch))
+}
+
+fn is_newer_version(latest: &str, current: &str) -> bool {
+    match (parse_semver_tuple(latest), parse_semver_tuple(current)) {
+        (Some(l), Some(c)) => l > c,
+        _ => false,
+    }
+}
+
+#[tauri::command]
+pub fn check_for_updates() -> Result<UpdateCheckView, String> {
+    let current_version = env!("CARGO_PKG_VERSION").to_string();
+    let output = Command::new("/usr/bin/curl")
+        .args([
+            "-sS",
+            "-L",
+            "--max-time",
+            "6",
+            "-w",
+            "\n%{http_code}",
+            "-H",
+            "Accept: application/vnd.github+json",
+            "-H",
+            "User-Agent: Irisport",
+            REPO_RELEASES_API,
+        ])
+        .output()
+        .map_err(|error| error.to_string())?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        return Err(if stderr.is_empty() {
+            "请求 GitHub 失败".to_string()
+        } else {
+            stderr
+        });
+    }
+
+    let raw = String::from_utf8_lossy(&output.stdout);
+    let Some((body, code_str)) = raw.trim_end().rsplit_once('\n') else {
+        return Err("无效响应".to_string());
+    };
+    let status_code = code_str.trim().parse::<u16>().unwrap_or(0);
+    if status_code == 404 {
+        return Ok(UpdateCheckView {
+            current_version,
+            latest_version: None,
+            has_update: false,
+            release_url: REPO_RELEASES_URL.to_string(),
+        });
+    }
+    if status_code != 200 {
+        return Err(format!("HTTP {status_code}"));
+    }
+
+    let json: serde_json::Value =
+        serde_json::from_str(body).map_err(|error| error.to_string())?;
+    let tag = json
+        .get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(ToString::to_string);
+    let release_url = json
+        .get("html_url")
+        .and_then(|v| v.as_str())
+        .filter(|u| u.starts_with("https://github.com/JacoryCYJin/irisport"))
+        .unwrap_or(REPO_RELEASES_URL)
+        .to_string();
+    let has_update = tag
+        .as_deref()
+        .map(|latest| is_newer_version(latest, &current_version))
+        .unwrap_or(false);
+
+    Ok(UpdateCheckView {
+        current_version,
+        latest_version: tag,
+        has_update,
+        release_url,
+    })
+}
+
+#[tauri::command]
+pub fn open_external_url(url: String) -> Result<(), String> {
+    if !url.starts_with("https://github.com/JacoryCYJin/irisport") {
+        return Err("不允许打开非官方仓库地址".to_string());
+    }
+    let output = Command::new("/usr/bin/open")
+        .arg(&url)
+        .output()
+        .map_err(|error| error.to_string())?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        Err(if stderr.is_empty() {
+            "打开链接失败".to_string()
+        } else {
+            stderr
+        })
+    }
 }
 
 #[tauri::command]
@@ -388,6 +692,12 @@ pub fn open_source(source: String) -> Result<(), String> {
         SourceKind::Claude => Command::new("/usr/bin/open")
             .args(["-a", "Claude"])
             .status(),
+        SourceKind::Cursor => Command::new("/usr/bin/open")
+            .args(["-a", "Cursor"])
+            .status(),
+        SourceKind::Windsurf => Command::new("/usr/bin/open")
+            .args(["-a", "Windsurf"])
+            .status(),
         _ => return Err("该来源没有可打开的应用".to_string()),
     };
     result
@@ -411,6 +721,12 @@ pub fn reveal_path(target: String) -> Result<(), String> {
         "antigravity-hooks" => antigravity::config_path(),
         "qoder-hooks" => qoder::config_path(),
         "claude-hooks" => claude::config_path(),
+        "cursor-hooks" => cursor::config_path(),
+        "windsurf-hooks" => windsurf::config_path(),
+        "gemini-cli-hooks" => gemini_cli::config_path(),
+        "copilot-hooks" => copilot::config_path(),
+        "opencode-hooks" => opencode::config_path(),
+        "pi-hooks" => pi::config_path(),
         _ => return Err("未知路径".to_string()),
     };
     let mut command = Command::new("/usr/bin/open");
@@ -427,20 +743,58 @@ pub fn reveal_path(target: String) -> Result<(), String> {
         .ok_or_else(|| "系统未接受打开请求".to_string())
 }
 
+fn configured_for(kind: SourceKind) -> Result<(bool, usize), String> {
+    match kind {
+        SourceKind::Codex => hooks_config::configured(),
+        SourceKind::KimiCode => kimi_code::configured(),
+        SourceKind::WorkBuddy => workbuddy::configured(),
+        SourceKind::Antigravity => antigravity::configured(),
+        SourceKind::Qoder => qoder::configured(),
+        SourceKind::Claude => claude::configured(),
+        SourceKind::Cursor => cursor::configured(),
+        SourceKind::Windsurf => windsurf::configured(),
+        SourceKind::GeminiCli => gemini_cli::configured(),
+        SourceKind::Copilot => copilot::configured(),
+        SourceKind::OpenCode => opencode::configured(),
+        SourceKind::Pi => pi::configured(),
+        _ => Ok((false, 0)),
+    }
+}
+
+fn resolve_cli_binary(name: &str) -> bool {
+    let mut candidates = Vec::new();
+    if let Some(home) = std::env::var_os("HOME") {
+        let home = PathBuf::from(home);
+        candidates.push(home.join(".local/bin").join(name));
+        candidates.push(home.join(".npm-global/bin").join(name));
+        candidates.push(home.join(".opencode/bin").join(name));
+        if let Ok(entries) = fs::read_dir(home.join(".nvm/versions/node")) {
+            for entry in entries.flatten() {
+                candidates.push(entry.path().join("bin").join(name));
+            }
+        }
+    }
+    candidates.push(PathBuf::from("/opt/homebrew/bin").join(name));
+    candidates.push(PathBuf::from("/usr/local/bin").join(name));
+    if candidates.into_iter().any(|path| path.is_file()) {
+        return true;
+    }
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            if dir.join(name).is_file() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
 pub fn refresh_hook_binary(app: &AppHandle) -> Result<(), String> {
-    let codex_entries = hooks_config::configured()?.1;
-    let kimi_entries = kimi_code::configured()?.1;
-    let workbuddy_entries = workbuddy::configured()?.1;
-    let antigravity_entries = antigravity::configured()?.1;
-    let qoder_entries = qoder::configured()?.1;
-    let claude_entries = claude::configured()?.1;
-    if codex_entries == 0
-        && kimi_entries == 0
-        && workbuddy_entries == 0
-        && antigravity_entries == 0
-        && qoder_entries == 0
-        && claude_entries == 0
-    {
+    let mut total_entries = 0;
+    for source in sources::ALL {
+        total_entries += configured_for(sources::kind(source))?.1;
+    }
+    if total_entries == 0 {
         return Ok(());
     }
     copy_hook_binary(app)
@@ -468,7 +822,7 @@ pub fn show_settings(app: &AppHandle, section: Option<String>) -> Result<(), Str
     let theme = saved_theme(&app.state::<Store>());
     let window =
         tauri::WebviewWindowBuilder::new(app, "settings", tauri::WebviewUrl::App(query.into()))
-            .title("设置")
+            .title("")
             .theme(parse_theme(&theme))
             .inner_size(680.0, 560.0)
             .min_inner_size(600.0, 480.0)
@@ -512,14 +866,10 @@ fn current_configured_sources() -> Vec<String> {
     sources::ALL
         .iter()
         .copied()
-        .filter(|source| match sources::kind(source) {
-            SourceKind::Codex => hooks_config::configured().map(|(ok, _)| ok).unwrap_or(false),
-            SourceKind::KimiCode => kimi_code::configured().map(|(ok, _)| ok).unwrap_or(false),
-            SourceKind::WorkBuddy => workbuddy::configured().map(|(ok, _)| ok).unwrap_or(false),
-            SourceKind::Antigravity => antigravity::configured().map(|(ok, _)| ok).unwrap_or(false),
-            SourceKind::Qoder => qoder::configured().map(|(ok, _)| ok).unwrap_or(false),
-            SourceKind::Claude => claude::configured().map(|(ok, _)| ok).unwrap_or(false),
-            _ => false,
+        .filter(|source| {
+            configured_for(sources::kind(source))
+                .map(|(ok, _)| ok)
+                .unwrap_or(false)
         })
         .map(ToString::to_string)
         .collect()
@@ -533,15 +883,7 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
     for source in sources::ALL {
         let kind = sources::kind(source);
         let mut issue = None;
-        let (configured, entries) = match match kind {
-            SourceKind::Codex => hooks_config::configured(),
-            SourceKind::KimiCode => kimi_code::configured(),
-            SourceKind::WorkBuddy => workbuddy::configured(),
-            SourceKind::Antigravity => antigravity::configured(),
-            SourceKind::Qoder => qoder::configured(),
-            SourceKind::Claude => claude::configured(),
-            _ => Ok((false, 0)),
-        } {
+        let (configured, entries) = match configured_for(kind) {
             Ok(result) => result,
             Err(error) => {
                 issue = Some(format!("配置无法读取：{error}"));
@@ -559,6 +901,12 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
                 SourceKind::Antigravity => antigravity::uses_current_wrapper(),
                 SourceKind::Qoder => qoder::uses_current_wrapper(),
                 SourceKind::Claude => claude::uses_current_wrapper(),
+                SourceKind::Cursor => cursor::uses_current_wrapper(),
+                SourceKind::Windsurf => windsurf::uses_current_wrapper(),
+                SourceKind::GeminiCli => gemini_cli::uses_current_wrapper(),
+                SourceKind::Copilot => copilot::uses_current_wrapper(),
+                SourceKind::OpenCode => opencode::uses_current_wrapper(),
+                SourceKind::Pi => pi::uses_current_wrapper(),
                 _ => Ok(true),
             } {
                 Ok(true) => {}
@@ -573,6 +921,12 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             SourceKind::Antigravity => antigravity::expected_entries(),
             SourceKind::Qoder => qoder::expected_entries(),
             SourceKind::Claude => claude::expected_entries(),
+            SourceKind::Cursor => cursor::expected_entries(),
+            SourceKind::Windsurf => windsurf::expected_entries(),
+            SourceKind::GeminiCli => gemini_cli::expected_entries(),
+            SourceKind::Copilot => copilot::expected_entries(),
+            SourceKind::OpenCode => opencode::expected_entries(),
+            SourceKind::Pi => pi::expected_entries(),
             _ => 0,
         };
         let installed = match kind {
@@ -587,6 +941,24 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             SourceKind::Claude => {
                 Path::new("/Applications/Claude.app").exists() || paths::claude_home().is_dir()
             }
+            SourceKind::Cursor => {
+                Path::new("/Applications/Cursor.app").exists()
+                    || cursor::config_path().is_file()
+            }
+            SourceKind::Windsurf => {
+                Path::new("/Applications/Windsurf.app").exists()
+                    || windsurf::config_path().is_file()
+            }
+            SourceKind::GeminiCli => {
+                resolve_cli_binary("gemini") || gemini_cli::config_path().is_file()
+            }
+            SourceKind::Copilot => {
+                resolve_cli_binary("copilot") || paths::copilot_home().is_dir()
+            }
+            SourceKind::OpenCode => {
+                resolve_cli_binary("opencode") || paths::opencode_home().is_dir()
+            }
+            SourceKind::Pi => resolve_cli_binary("pi") || paths::pi_home().is_dir(),
             _ => false,
         };
         let config_path = match kind {
@@ -596,6 +968,12 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             SourceKind::Antigravity => antigravity::config_path(),
             SourceKind::Qoder => qoder::config_path(),
             SourceKind::Claude => claude::config_path(),
+            SourceKind::Cursor => cursor::config_path(),
+            SourceKind::Windsurf => windsurf::config_path(),
+            SourceKind::GeminiCli => gemini_cli::config_path(),
+            SourceKind::Copilot => copilot::config_path(),
+            SourceKind::OpenCode => opencode::config_path(),
+            SourceKind::Pi => pi::config_path(),
             _ => PathBuf::new(),
         };
         let enabled = match &explicit_enabled {
@@ -730,6 +1108,14 @@ mod tests {
         assert!(!current_config_verified(true, None, Some(200)));
         assert!(current_config_verified(true, Some(100), None));
         assert!(!current_config_verified(false, Some(200), None));
+    }
+
+    #[test]
+    fn newer_version_compares_semver_tuples() {
+        assert!(is_newer_version("v0.2.0", "0.1.0"));
+        assert!(is_newer_version("0.1.1", "0.1.0"));
+        assert!(!is_newer_version("v0.1.0", "0.1.0"));
+        assert!(!is_newer_version("v0.0.9", "0.1.0"));
     }
 
     #[test]

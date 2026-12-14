@@ -27,6 +27,7 @@ pub fn toggle(app: &AppHandle, rect: Option<tauri::Rect>) {
 pub fn hide(app: &AppHandle) {
     if let Some(window) = app.get_webview_window("panel") {
         let _ = window.hide();
+        let _ = app.emit("panel-closed", ());
     }
 }
 

@@ -13,7 +13,7 @@ export interface SessionView {
   pending: boolean;
   supports_open: boolean;
   can_dismiss: boolean;
-  state: "running" | "completed" | "failed" | "interrupted";
+  state: "running" | "waiting" | "completed" | "failed" | "interrupted";
   updated_at: number;
 }
 
@@ -49,20 +49,54 @@ export type BooleanPreferenceKey =
   | "show_unread_count"
   | "notifications_enabled"
   | "notification_sound"
-  | "show_excerpt_in_notification";
+  | "show_excerpt_in_notification"
+  | "compact_panel"
+  | "global_shortcut_enabled"
+  | "dnd_enabled";
 
 export type ThemeMode = "system" | "light" | "dark";
+export type Locale = "zh-CN" | "zh-TW" | "en-US";
+export type QuotaHoverMode = "inline" | "popover";
 
 export interface Preferences {
   show_unread_count: boolean;
   notifications_enabled: boolean;
   notification_sound: boolean;
   show_excerpt_in_notification: boolean;
+  compact_panel: boolean;
+  global_shortcut_enabled: boolean;
+  dnd_enabled: boolean;
   theme: ThemeMode;
+  locale: Locale;
+  quota_hover_mode: QuotaHoverMode;
+}
+
+export interface UpdateCheckResult {
+  current_version: string;
+  latest_version: string | null;
+  has_update: boolean;
+  release_url: string;
+}
+
+let activeThemeMode: ThemeMode = "system";
+let systemThemeQuery: MediaQueryList | null = null;
+
+function resolveTheme(theme: ThemeMode): "light" | "dark" {
+  if (theme === "dark" || theme === "light") return theme;
+  return systemThemeQuery?.matches ? "dark" : "light";
 }
 
 export function applyDocumentTheme(theme: ThemeMode) {
-  document.documentElement.dataset.theme = theme;
+  activeThemeMode = theme;
+  if (!systemThemeQuery && typeof window !== "undefined" && window.matchMedia) {
+    systemThemeQuery = window.matchMedia("(prefers-color-scheme: dark)");
+    systemThemeQuery.addEventListener("change", () => {
+      if (activeThemeMode === "system") {
+        document.documentElement.dataset.theme = resolveTheme("system");
+      }
+    });
+  }
+  document.documentElement.dataset.theme = resolveTheme(theme);
 }
 
 export type SettingsSection = "general" | "notifications" | "sources";
@@ -78,6 +112,11 @@ export interface QuotaWindow {
   resets_at: number | null;
 }
 
+export interface QuotaExtraGroup {
+  label: string;
+  windows: QuotaWindow[];
+}
+
 export interface QuotaItem {
   source: string;
   label: string;
@@ -87,7 +126,7 @@ export interface QuotaItem {
   outer: QuotaWindow | null;
   usage_label: string | null;
   detail: string | null;
-  extra_lines: string[];
+  extra_groups: QuotaExtraGroup[];
   updated_at: number;
 }
 
@@ -103,6 +142,7 @@ export const api = {
       source: session.source,
       sessionId: session.session_id,
     }),
+  dismissAllSessions: () => invoke<number>("dismiss_all_sessions"),
   installSource: (source: string) =>
     invoke<AppStatus>("install_source", { source }),
   uninstallSource: (source: string) =>
@@ -117,6 +157,9 @@ export const api = {
   setPreference: (key: BooleanPreferenceKey, value: boolean) =>
     invoke<void>("set_preference", { key, value }),
   setTheme: (theme: ThemeMode) => invoke<void>("set_theme", { theme }),
+  setLocale: (locale: Locale) => invoke<void>("set_locale", { locale }),
+  setQuotaHoverMode: (mode: QuotaHoverMode) =>
+    invoke<void>("set_quota_hover_mode", { mode }),
   hidePanel: () => invoke<void>("hide_panel"),
   showPanel: () => invoke<void>("show_panel"),
   setPanelHeight: (height: number) =>
@@ -132,6 +175,14 @@ export const api = {
       | "workbuddy-hooks"
       | "antigravity-hooks"
       | "qoder-hooks"
-      | "claude-hooks",
+      | "claude-hooks"
+      | "cursor-hooks"
+      | "windsurf-hooks"
+      | "gemini-cli-hooks"
+      | "copilot-hooks"
+      | "opencode-hooks"
+      | "pi-hooks",
   ) => invoke<void>("reveal_path", { target }),
+  checkForUpdates: () => invoke<UpdateCheckResult>("check_for_updates"),
+  openExternalUrl: (url: string) => invoke<void>("open_external_url", { url }),
 };
