@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { nextTick, onMounted, onUnmounted, ref, watch } from "vue";
+import { computed, nextTick, onMounted, onUnmounted, ref, watch } from "vue";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import {
   isPermissionGranted,
@@ -13,10 +13,12 @@ import SessionRow from "./components/SessionRow.vue";
 import {
   api,
   applyDocumentTheme,
+  type Locale,
   type Preferences,
   type QuotaItem,
   type SessionView,
 } from "./lib/api";
+import { t, translateWindowLabel } from "./lib/i18n";
 
 const sessions = ref<SessionView[]>([]);
 const quotas = ref<QuotaItem[]>([]);
@@ -25,24 +27,101 @@ const busy = ref(false);
 const message = ref("");
 const messageTone = ref<"info" | "error">("info");
 const panelRef = ref<HTMLElement | null>(null);
+const quotaStripRef = ref<{ resetHover: () => void } | null>(null);
 const now = ref(Date.now());
+const locale = computed<Locale>(() => preferences.value?.locale ?? "zh-CN");
+const isCompactPanel = computed(() => Boolean(preferences.value?.compact_panel));
+const showQuotaStrip = computed(
+  () => quotas.value.length > 0 || (isCompactPanel.value && sessions.value.length > 0),
+);
+const showSessionList = computed(() =>
+  isCompactPanel.value
+    ? !showQuotaStrip.value
+    : sessions.value.length > 0 || quotas.value.length === 0,
+);
 
 let unlisteners: UnlistenFn[] = [];
 let notificationListener: { unregister: () => Promise<void> } | null = null;
 let clockTimer: ReturnType<typeof setInterval> | null = null;
 let quotaTimer: ReturnType<typeof setInterval> | null = null;
 
+function startClock() {
+  if (clockTimer) return;
+  now.value = Date.now();
+  clockTimer = setInterval(() => {
+    now.value = Date.now();
+  }, 1000);
+}
+
+function stopClock() {
+  if (!clockTimer) return;
+  clearInterval(clockTimer);
+  clockTimer = null;
+}
+let quotaInitialized = false;
+const lastQuotaSnapshot = new Map<string, { remaining: number; resetsAt: number | null }>();
+const notifiedQuotaResets = new Set<string>();
+
 async function refreshSessions() {
   try {
     sessions.value = await api.listSessions();
   } catch (error) {
-    setMessage(`读取列表失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "err_read_sessions", { err: String(error) }), "error");
+  }
+}
+
+async function notifyQuotaReset(item: QuotaItem, winLabel: string, remaining: number) {
+  try {
+    const prefs = preferences.value;
+    if (!prefs?.notifications_enabled || prefs.dnd_enabled || !(await isPermissionGranted())) return;
+    sendNotification({
+      title: t(locale.value, "notif_quota_reset_title", {
+        source: item.label,
+        window: translateWindowLabel(locale.value, winLabel),
+      }),
+      body: t(locale.value, "notif_quota_reset_body", {
+        percent: Math.round(remaining),
+      }),
+      sound: prefs.notification_sound ? "Ping" : undefined,
+    });
+  } catch {}
+}
+
+function checkQuotaResets(items: QuotaItem[]) {
+  const firstPass = !quotaInitialized;
+  quotaInitialized = true;
+  for (const item of items) {
+    const windows = [item.inner, item.outer].filter(
+      (win): win is NonNullable<typeof win> => Boolean(win),
+    );
+    for (const win of windows) {
+      const key = `${item.source}:${win.label}`;
+      const prev = lastQuotaSnapshot.get(key);
+      const curr = { remaining: win.remaining_percent, resetsAt: win.resets_at };
+      lastQuotaSnapshot.set(key, curr);
+      if (firstPass || !prev) continue;
+      const rolledToNewCycle =
+        prev.resetsAt !== null &&
+        curr.resetsAt !== null &&
+        curr.resetsAt > prev.resetsAt + 60_000 &&
+        curr.remaining > prev.remaining;
+      const restoredFull = prev.remaining < 99 && curr.remaining >= 99;
+      if (restoredFull || rolledToNewCycle) {
+        const dedupeKey = `${key}:${curr.resetsAt ?? "full"}`;
+        if (!notifiedQuotaResets.has(dedupeKey)) {
+          notifiedQuotaResets.add(dedupeKey);
+          void notifyQuotaReset(item, win.label, curr.remaining);
+        }
+      }
+    }
   }
 }
 
 async function refreshQuotas() {
   try {
-    quotas.value = await api.listQuotas();
+    const next = await api.listQuotas();
+    quotas.value = next;
+    checkQuotaResets(next);
   } catch {}
 }
 
@@ -51,7 +130,7 @@ async function refreshPreferences() {
     preferences.value = await api.preferences();
     applyDocumentTheme(preferences.value.theme);
   } catch (error) {
-    setMessage(`读取偏好失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "err_read_prefs", { err: String(error) }), "error");
   }
 }
 
@@ -81,7 +160,7 @@ async function fitPanelHeight() {
   } catch {}
 }
 
-watch([sessions, quotas, message], () => {
+watch([sessions, quotas, message, preferences], () => {
   void fitPanelHeight();
 });
 
@@ -91,13 +170,13 @@ async function openSession(session: SessionView) {
   try {
     const result = await api.openSession(session);
     if (!result.ok) {
-      setMessage(result.message || "打开失败，提醒已保留。", "error");
+      setMessage(result.message || t(locale.value, "err_open_failed_kept"), "error");
     } else {
       setMessage("");
     }
     await refreshSessions();
   } catch (error) {
-    setMessage(`打开失败，提醒已保留：${String(error)}`, "error");
+    setMessage(t(locale.value, "err_open_failed_detail", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -111,7 +190,7 @@ async function dismissSession(session: SessionView) {
     setMessage("");
     await refreshSessions();
   } catch (error) {
-    setMessage(`清除任务失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "err_dismiss_failed", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -122,7 +201,7 @@ async function openSettings() {
     await api.openSettings();
     await api.hidePanel();
   } catch (error) {
-    setMessage(`无法打开设置：${String(error)}`, "error");
+    setMessage(t(locale.value, "err_open_settings", { err: String(error) }), "error");
   }
 }
 
@@ -145,16 +224,39 @@ function onKeydown(event: KeyboardEvent) {
   rows[next]?.focus();
 }
 
+async function notifyWaiting(session: SessionView) {
+  try {
+    const prefs = preferences.value;
+    if (!prefs?.notifications_enabled || prefs.dnd_enabled || !(await isPermissionGranted())) return;
+    const title =
+      session.session_title?.trim() ||
+      session.prompt_excerpt?.trim() ||
+      t(locale.value, "notif_waiting_fallback_body");
+    sendNotification({
+      title: t(locale.value, "notif_waiting_title", { source: session.source_label }),
+      body: prefs.show_excerpt_in_notification
+        ? title
+        : t(locale.value, "notif_waiting_body_hidden"),
+      sound: prefs.notification_sound ? "Ping" : undefined,
+      actionTypeId: "agent-result",
+      extra: { source: session.source, sessionId: session.session_id },
+    });
+  } catch {}
+}
+
 async function notifyResult(session: SessionView) {
   try {
     const prefs = preferences.value;
-    if (!prefs?.notifications_enabled || !(await isPermissionGranted())) return;
-    const title = session.session_title?.trim() || session.prompt_excerpt?.trim() || "Agent 任务已完成";
+    if (!prefs?.notifications_enabled || prefs.dnd_enabled || !(await isPermissionGranted())) return;
+    const title =
+      session.session_title?.trim() ||
+      session.prompt_excerpt?.trim() ||
+      t(locale.value, "notif_done_fallback_title");
     sendNotification({
       title: `${session.source_label} · ${title}`,
       body: prefs.show_excerpt_in_notification
-        ? session.prompt_excerpt?.trim() || "新结果等待查看"
-        : "新结果等待查看",
+        ? session.prompt_excerpt?.trim() || t(locale.value, "notif_done_body_default")
+        : t(locale.value, "notif_done_body_default"),
       sound: prefs.notification_sound ? "Ping" : undefined,
       actionTypeId: "agent-result",
       extra: { source: session.source, sessionId: session.session_id },
@@ -167,7 +269,7 @@ async function setupNotifications() {
     await registerActionTypes([
       {
         id: "agent-result",
-        actions: [{ id: "open", title: "查看结果" }],
+        actions: [{ id: "open", title: t(locale.value, "notif_action_open") }],
       },
     ]);
     notificationListener = await onAction((event) => {
@@ -181,7 +283,7 @@ async function setupNotifications() {
           const result = await api.openSession({ source, session_id: sessionId });
           if (!result.ok) {
             if (matched?.supports_open) {
-              setMessage(result.message || "打开失败，提醒已保留。", "error");
+              setMessage(result.message || t(locale.value, "err_open_failed_kept"), "error");
             }
             await api.showPanel();
           }
@@ -199,7 +301,7 @@ onMounted(async () => {
   await fitPanelHeight();
   unlisteners.push(
     await listen("sessions-updated", () => {
-      void Promise.all([refreshSessions(), refreshQuotas()]);
+      void refreshSessions();
     }),
   );
   unlisteners.push(await listen("source-status-updated", refreshQuotas));
@@ -207,16 +309,25 @@ onMounted(async () => {
   unlisteners.push(await listen<SessionView>("task-completed", (event) => {
     void notifyResult(event.payload);
   }));
+  unlisteners.push(await listen<SessionView>("task-waiting", (event) => {
+    void notifyWaiting(event.payload);
+  }));
   unlisteners.push(
     await listen("panel-opened", async () => {
+      quotaStripRef.value?.resetHover();
+      startClock();
       await Promise.all([refreshSessions(), refreshQuotas(), refreshPreferences()]);
       await fitPanelHeight();
     }),
   );
+  unlisteners.push(
+    await listen("panel-closed", () => {
+      quotaStripRef.value?.resetHover();
+      (document.activeElement as HTMLElement | null)?.blur?.();
+      stopClock();
+    }),
+  );
   await setupNotifications();
-  clockTimer = setInterval(() => {
-    now.value = Date.now();
-  }, 1000);
   quotaTimer = setInterval(() => {
     void refreshQuotas();
   }, 60_000);
@@ -227,7 +338,7 @@ onUnmounted(() => {
   unlisteners.forEach((unlisten) => unlisten());
   unlisteners = [];
   if (notificationListener) void notificationListener.unregister();
-  if (clockTimer) clearInterval(clockTimer);
+  stopClock();
   if (quotaTimer) clearInterval(quotaTimer);
   window.removeEventListener("keydown", onKeydown);
 });
@@ -236,20 +347,26 @@ onUnmounted(() => {
 <template>
   <main ref="panelRef" class="panel">
     <QuotaStrip
-      v-if="quotas.length > 0"
+      v-if="showQuotaStrip"
+      ref="quotaStripRef"
       :items="quotas"
+      :sessions="sessions"
       :now="now"
-      :compact="sessions.length === 0"
+      :compact="isCompactPanel || sessions.length === 0"
+      :compact-panel="isCompactPanel"
+      :hover-mode="preferences?.quota_hover_mode ?? 'inline'"
+      :locale="locale"
+      @open-source-session="openSession"
     />
 
     <section
-      v-if="sessions.length > 0 || quotas.length === 0"
+      v-if="showSessionList"
       class="list"
-      aria-label="Agent 任务与待查看结果"
+      :aria-label="t(locale, 'panel_aria_list')"
     >
       <div class="list-content">
         <div v-if="sessions.length === 0" class="empty">
-          <p class="empty-title">暂无待查看的结果</p>
+          <p class="empty-title">{{ t(locale, "panel_empty") }}</p>
         </div>
         <SessionRow
           v-for="session in sessions"
@@ -258,6 +375,7 @@ onUnmounted(() => {
           :session="session"
           :busy="busy"
           :now="now"
+          :locale="locale"
           @open="openSession"
           @dismiss="dismissSession"
         />
@@ -269,7 +387,7 @@ onUnmounted(() => {
     <footer class="panel-footer">
       <button class="settings-row" type="button" @click="openSettings">
         <AppIcon class="gear" name="gear" />
-        <span>设置</span>
+        <span>{{ t(locale, "panel_settings") }}</span>
       </button>
     </footer>
   </main>

@@ -6,12 +6,18 @@ mod claude;
 mod codex;
 mod codex_state;
 mod commands;
+mod copilot;
+mod cursor;
+mod gemini_cli;
+mod hook_json;
 mod hooks_config;
 mod kimi_code;
 mod kimi_code_state;
 mod migration;
+mod opencode;
 mod panel;
 mod paths;
+mod pi;
 mod process_watchdog;
 mod qoder;
 mod qoder_state;
@@ -19,6 +25,7 @@ mod quota;
 mod sources;
 mod store;
 mod tray;
+mod windsurf;
 mod workbuddy;
 mod workbuddy_state;
 
@@ -32,6 +39,15 @@ fn main() {
         }))
         .plugin(tauri_plugin_autostart::Builder::new().build())
         .plugin(tauri_plugin_notification::init())
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, _shortcut, event| {
+                    if event.state() == tauri_plugin_global_shortcut::ShortcutState::Pressed {
+                        panel::toggle(app, None);
+                    }
+                })
+                .build(),
+        )
         .setup(|app| {
             setup(app).map_err(|error| {
                 Box::new(std::io::Error::other(error)) as Box<dyn std::error::Error>
@@ -48,6 +64,7 @@ fn main() {
             commands::list_sessions,
             commands::open_session,
             commands::dismiss_session,
+            commands::dismiss_all_sessions,
             commands::install_source,
             commands::uninstall_source,
             commands::enable_source,
@@ -57,12 +74,16 @@ fn main() {
             commands::preferences,
             commands::set_preference,
             commands::set_theme,
+            commands::set_locale,
+            commands::set_quota_hover_mode,
             commands::hide_panel,
             commands::show_panel,
             commands::set_panel_height,
             commands::open_settings,
             commands::open_source,
-            commands::reveal_path
+            commands::reveal_path,
+            commands::check_for_updates,
+            commands::open_external_url
         ])
         .run(tauri::generate_context!())
         .expect("无法启动 Irisport");
@@ -104,7 +125,9 @@ fn setup(app: &mut tauri::App) -> Result<(), String> {
     antigravity_state::start(app.handle().clone(), store.clone());
     qoder_state::start(app.handle().clone(), store.clone());
     process_watchdog::start(app.handle().clone(), store.clone());
+    let shortcut_enabled = store.preference_bool("global_shortcut_enabled", true);
     quota::warm_background(app.handle().clone(), store);
+    commands::sync_global_shortcut(app.handle(), shortcut_enabled);
 
     Ok(())
 }

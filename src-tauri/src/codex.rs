@@ -7,7 +7,7 @@ use std::fs::{self, OpenOptions};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Emitter};
 
 const LATENCY_LIMIT: usize = 200;
@@ -22,13 +22,18 @@ pub fn start(app: AppHandle, store: Store) {
             .flatten()
             .and_then(|value| value.parse::<u64>().ok())
             .unwrap_or(0);
-        let mut ticks = 0u64;
-        let mut known_results = store
-            .list_sessions()
-            .unwrap_or_default()
-            .into_iter()
-            .map(|session| ((session.source, session.session_id), session.result_seq))
+        let mut last_activity = Instant::now();
+        let mut last_migration_check = Instant::now();
+        let initial_sessions = store.list_sessions().unwrap_or_default();
+        let mut known_results = initial_sessions
+            .iter()
+            .map(|session| ((session.source.clone(), session.session_id.clone()), session.result_seq))
             .collect::<HashMap<_, _>>();
+        let mut known_waiting = initial_sessions
+            .iter()
+            .filter(|session| session.state == "waiting")
+            .map(|session| (session.source.clone(), session.session_id.clone()))
+            .collect::<std::collections::HashSet<_>>();
 
         loop {
             let mut changed = false;
@@ -72,27 +77,44 @@ pub fn start(app: AppHandle, store: Store) {
                         )
                     })
                     .collect::<HashMap<_, _>>();
+                let current_waiting = sessions
+                    .iter()
+                    .filter(|session| session.state == "waiting")
+                    .map(|session| (session.source.clone(), session.session_id.clone()))
+                    .collect::<std::collections::HashSet<_>>();
                 for session in sessions {
                     let key = (session.source.clone(), session.session_id.clone());
                     if session.result_seq > known_results.get(&key).copied().unwrap_or(0) {
                         let _ = app.emit("task-completed", &session);
+                    } else if session.state == "waiting" && !known_waiting.contains(&key) {
+                        let _ = app.emit("task-waiting", &session);
                     }
                 }
                 known_results = current_results;
+                known_waiting = current_waiting;
                 let _ = app.emit("sessions-updated", ());
             }
             if touched {
                 let _ = app.emit("source-status-updated", ());
             }
 
-            ticks += 1;
-            if ticks % 1200 == 0 {
+            if changed || touched {
+                last_activity = Instant::now();
+            }
+
+            if last_migration_check.elapsed() >= Duration::from_secs(60) {
+                last_migration_check = Instant::now();
                 if let Ok(version) = store.storage_version() {
                     migration_pending = version < 2;
                 }
             }
 
-            thread::sleep(Duration::from_millis(50));
+            let delay = if last_activity.elapsed() < Duration::from_secs(3) {
+                Duration::from_millis(50)
+            } else {
+                Duration::from_millis(400)
+            };
+            thread::sleep(delay);
         }
     });
 }

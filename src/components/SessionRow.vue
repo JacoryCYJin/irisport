@@ -1,14 +1,21 @@
 <script setup lang="ts">
 import { computed } from "vue";
-import type { SessionView } from "../lib/api";
+import type { Locale, SessionView } from "../lib/api";
+import { t } from "../lib/i18n";
 import { formatDuration } from "../lib/time";
 import SourceIcon from "./SourceIcon.vue";
 
-const props = defineProps<{
-  session: SessionView;
-  busy: boolean;
-  now: number;
-}>();
+const props = withDefaults(
+  defineProps<{
+    session: SessionView;
+    busy: boolean;
+    now: number;
+    locale?: Locale;
+  }>(),
+  {
+    locale: "zh-CN",
+  },
+);
 
 const emit = defineEmits<{
   open: [session: SessionView];
@@ -19,7 +26,7 @@ const title = computed(() => {
   const sessionTitle = props.session.session_title?.trim();
   if (sessionTitle) return sessionTitle;
   const excerpt = props.session.prompt_excerpt?.trim();
-  return excerpt || "Agent 任务";
+  return excerpt || t(props.locale, "task_fallback_title");
 });
 
 const workTime = computed(() => {
@@ -32,6 +39,7 @@ const workTime = computed(() => {
 
 const dotClass = computed(() => ({
   pending: props.session.pending,
+  waiting: props.session.state === "waiting",
   done: props.session.state === "completed",
   failed: props.session.state === "failed",
   interrupted: props.session.state === "interrupted",
@@ -39,7 +47,9 @@ const dotClass = computed(() => ({
 
 const canOpen = computed(() => props.session.supports_open);
 const actionLabel = computed(() =>
-  props.session.pending ? "打开原对话，任务保持进行中" : "打开结果",
+  props.session.pending
+    ? t(props.locale, "action_focus_app")
+    : t(props.locale, "action_open_result"),
 );
 </script>
 
@@ -75,8 +85,8 @@ const actionLabel = computed(() =>
       class="session-dismiss"
       type="button"
       :disabled="busy"
-      aria-label="清除此条任务"
-      title="清除此条任务"
+      :aria-label="t(locale, 'dismiss_one')"
+      :title="t(locale, 'dismiss_one')"
       @click.stop="emit('dismiss', session)"
     >
       <svg viewBox="0 0 12 12" fill="none" aria-hidden="true">

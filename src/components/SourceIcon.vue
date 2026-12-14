@@ -6,19 +6,33 @@ import workBuddyLogo from "../assets/sources/workbuddy.png";
 import antigravityLogo from "../assets/sources/antigravity.png";
 import qoderLogo from "../assets/sources/qoder.png";
 import claudeLogo from "../assets/sources/claude.png";
+import cursorLogo from "../assets/sources/cursor.png";
+import windsurfLogo from "../assets/sources/windsurf.png";
+import geminiCliLogo from "../assets/sources/gemini-cli.png";
+import copilotLogo from "../assets/sources/copilot.png";
+import opencodeLogo from "../assets/sources/opencode.png";
+import piLogo from "../assets/sources/pi.png";
 
 const props = defineProps<{
   source: string;
 }>();
 
-const logo = computed(() => {
-  if (props.source === "kimi-code") return kimiCodeLogo;
-  if (props.source === "workbuddy") return workBuddyLogo;
-  if (props.source === "antigravity") return antigravityLogo;
-  if (props.source === "qoder") return qoderLogo;
-  if (props.source === "claude") return claudeLogo;
-  return chatGptLogo;
-});
+const SOURCE_LOGOS: Record<string, string> = {
+  codex: chatGptLogo,
+  "kimi-code": kimiCodeLogo,
+  workbuddy: workBuddyLogo,
+  antigravity: antigravityLogo,
+  qoder: qoderLogo,
+  claude: claudeLogo,
+  cursor: cursorLogo,
+  windsurf: windsurfLogo,
+  "gemini-cli": geminiCliLogo,
+  copilot: copilotLogo,
+  opencode: opencodeLogo,
+  pi: piLogo,
+};
+
+const logo = computed(() => SOURCE_LOGOS[props.source] ?? chatGptLogo);
 </script>
 
 <template>

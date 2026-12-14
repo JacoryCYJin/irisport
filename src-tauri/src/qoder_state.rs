@@ -10,13 +10,17 @@ use tauri::{AppHandle, Emitter};
 const STALE_RUNNING_GRACE_MS: i64 = 10_000;
 
 pub fn start(app: AppHandle, store: Store) {
-    thread::spawn(move || loop {
-        thread::sleep(Duration::from_millis(500));
+    thread::spawn(move || {
+        let mut sleep_ms = 500u64;
+        loop {
+            thread::sleep(Duration::from_millis(sleep_ms));
 
-        let sessions = store.qoder_sync_sessions().unwrap_or_default();
-        if sessions.is_empty() {
-            continue;
-        }
+            let sessions = store.qoder_sync_sessions().unwrap_or_default();
+            if sessions.is_empty() {
+                sleep_ms = 2500;
+                continue;
+            }
+            sleep_ms = 500;
 
         let path = paths::qoder_app_db_path();
         if !path.is_file() {
@@ -42,6 +46,7 @@ pub fn start(app: AppHandle, store: Store) {
                 tray::set_count(&app, count);
             }
             let _ = app.emit("sessions-updated", ());
+        }
         }
     });
 }

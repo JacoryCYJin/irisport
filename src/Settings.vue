@@ -14,22 +14,27 @@ import {
   applyDocumentTheme,
   type AppStatus,
   type BooleanPreferenceKey,
+  type Locale,
   type Preferences,
+  type QuotaHoverMode,
   type SettingsSection,
   type SourceStatus,
   type ThemeMode,
+  type UpdateCheckResult,
 } from "./lib/api";
+import { t, type MessageKey } from "./lib/i18n";
 import { formatRelative } from "./lib/time";
 
-const tabs: { id: SettingsSection; label: string; icon: IconName }[] = [
-  { id: "general", label: "通用", icon: "gear" },
-  { id: "notifications", label: "通知", icon: "bell" },
-  { id: "sources", label: "来源", icon: "sources" },
-];
+const tabs = computed<{ id: SettingsSection; label: string; icon: IconName }[]>(() => [
+  { id: "general", label: t(locale.value, "tab_general"), icon: "gear" },
+  { id: "notifications", label: t(locale.value, "tab_notifications"), icon: "bell" },
+  { id: "sources", label: t(locale.value, "tab_sources"), icon: "sources" },
+]);
 
 const initialSection = new URLSearchParams(window.location.search).get("section");
+const validSections: SettingsSection[] = ["general", "notifications", "sources"];
 const section = ref<SettingsSection>(
-  tabs.some((tab) => tab.id === initialSection)
+  validSections.includes(initialSection as SettingsSection)
     ? (initialSection as SettingsSection)
     : "general",
 );
@@ -39,16 +44,33 @@ const preferences = ref<Preferences>({
   notifications_enabled: false,
   notification_sound: false,
   show_excerpt_in_notification: true,
+  compact_panel: false,
+  global_shortcut_enabled: true,
+  dnd_enabled: false,
   theme: "system",
+  locale: "zh-CN",
+  quota_hover_mode: "inline",
 });
-const themeOptions: { id: ThemeMode; label: string }[] = [
-  { id: "system", label: "跟随系统" },
-  { id: "light", label: "浅色" },
-  { id: "dark", label: "深色" },
+const locale = computed<Locale>(() => preferences.value.locale);
+const themeOptions = computed<{ id: ThemeMode; label: string }[]>(() => [
+  { id: "system", label: t(locale.value, "theme_system") },
+  { id: "light", label: t(locale.value, "theme_light") },
+  { id: "dark", label: t(locale.value, "theme_dark") },
+]);
+const hoverOptions = computed<{ id: QuotaHoverMode; label: string }[]>(() => [
+  { id: "inline", label: t(locale.value, "hover_inline") },
+  { id: "popover", label: t(locale.value, "hover_popover") },
+]);
+const localeOptions: { id: Locale; label: string }[] = [
+  { id: "zh-CN", label: "简体中文" },
+  { id: "zh-TW", label: "繁體中文" },
+  { id: "en-US", label: "English" },
 ];
 const autostartEnabled = ref(false);
 const selectedSource = ref<string | null>(null);
 const showAddMenu = ref(false);
+const checkingUpdates = ref(false);
+const updateInfo = ref<UpdateCheckResult | null>(null);
 const busy = ref(false);
 const message = ref("");
 const messageTone = ref<"info" | "error">("info");
@@ -75,13 +97,16 @@ function navigate(value: SettingsSection) {
 }
 
 function connectionLabel(source: SourceStatus) {
-  if (!source.supports_completion) return source.installed ? "已安装" : "未安装";
-  if (!source.installed) return "未安装";
-  if (source.issue) return "需要处理";
-  if (!source.configured) return "未连接";
-  if (source.update_available) return "可更新";
-  if (!source.verified_current) return "等待验证";
-  return "已验证";
+  const l = locale.value;
+  if (!source.supports_completion) {
+    return t(l, source.installed ? "state_installed" : "state_not_installed");
+  }
+  if (!source.installed) return t(l, "state_not_installed");
+  if (source.issue) return t(l, "state_issue");
+  if (!source.configured) return t(l, "state_unconfigured");
+  if (source.update_available) return t(l, "state_update");
+  if (!source.verified_current) return t(l, "state_pending_verify");
+  return t(l, "state_verified");
 }
 
 function connectionTone(source: SourceStatus) {
@@ -97,14 +122,16 @@ function connectionTone(source: SourceStatus) {
 }
 
 function lastEvent(source: SourceStatus) {
-  return source.last_event_at ? formatRelative(source.last_event_at) : "暂无";
+  return source.last_event_at
+    ? formatRelative(source.last_event_at, locale.value)
+    : t(locale.value, "status_last_event_none");
 }
 
 async function refresh() {
   try {
     status.value = await api.appStatus();
   } catch (error) {
-    setMessage(`读取来源状态失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_read_sources_failed", { err: String(error) }), "error");
   }
 }
 
@@ -113,9 +140,9 @@ async function checkSources() {
   setMessage("");
   try {
     status.value = await api.appStatus();
-    setMessage("来源健康检查已完成。");
+    setMessage(t(locale.value, "msg_check_done"));
   } catch (error) {
-    setMessage(`来源检查失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_check_failed", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -126,30 +153,28 @@ async function refreshPreferences() {
     preferences.value = await api.preferences();
     applyDocumentTheme(preferences.value.theme);
   } catch (error) {
-    setMessage(`读取偏好失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "err_read_prefs", { err: String(error) }), "error");
   }
 }
+
+const installMessageKey: Record<string, MessageKey> = {
+  codex: "msg_install_codex",
+  workbuddy: "msg_install_workbuddy",
+  antigravity: "msg_install_antigravity",
+  qoder: "msg_install_qoder",
+  claude: "msg_install_claude",
+  "kimi-code": "msg_install_kimi",
+};
 
 async function install(source: SourceStatus) {
   busy.value = true;
   setMessage("");
   try {
     status.value = await api.installSource(source.source);
-    setMessage(
-      source.source === "codex"
-        ? "ChatGPT 配置已写入。如出现提示，请重新信任 Irisport hooks，然后发送一次任务。"
-        : source.source === "workbuddy"
-          ? "WorkBuddy 配置已写入。请开始一个新会话，并发送一次任务验证 hooks。"
-          : source.source === "antigravity"
-            ? "Antigravity 配置已写入。请开始一个新会话，并发送一次任务验证 hooks。"
-            : source.source === "qoder"
-              ? "Qoder 配置已写入。请开始一个新会话，并发送一次任务验证 hooks。"
-              : source.source === "claude"
-                ? "Claude 配置已写入。请开始一个新会话，并发送一次任务验证 hooks。"
-                : "Kimi Code 配置已写入。请开始一个新会话，让 hooks 生效。",
-    );
+    const key = installMessageKey[source.source] ?? "msg_install_kimi";
+    setMessage(t(locale.value, key));
   } catch (error) {
-    setMessage(`连接失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_connect_failed", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -160,9 +185,9 @@ async function uninstall(source: SourceStatus) {
   setMessage("");
   try {
     status.value = await api.uninstallSource(source.source);
-    setMessage(`已断开 ${source.label}，其他 hooks 未被修改。`);
+    setMessage(t(locale.value, "msg_disconnected", { label: source.label }));
   } catch (error) {
-    setMessage(`断开失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_disconnect_failed", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -176,7 +201,7 @@ async function addSource(source: SourceStatus) {
     showAddMenu.value = false;
     selectedSource.value = source.source;
   } catch (error) {
-    setMessage(`添加失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_add_failed", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -188,9 +213,9 @@ async function removeSource(source: SourceStatus) {
   try {
     status.value = await api.disableSource(source.source);
     selectedSource.value = null;
-    setMessage(`已从列表移除 ${source.label}，可在右上角「+ 添加」重新加入。`);
+    setMessage(t(locale.value, "msg_removed", { label: source.label }));
   } catch (error) {
-    setMessage(`移除失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_remove_failed", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -200,7 +225,13 @@ async function openSource(source: SourceStatus) {
   try {
     await api.openSource(source.source);
   } catch (error) {
-    setMessage(`无法打开 ${source.label}：${String(error)}`, "error");
+    setMessage(
+      t(locale.value, "msg_open_source_failed", {
+        label: source.label,
+        err: String(error),
+      }),
+      "error",
+    );
   }
 }
 
@@ -211,7 +242,13 @@ type RevealTarget =
   | "workbuddy-hooks"
   | "antigravity-hooks"
   | "qoder-hooks"
-  | "claude-hooks";
+  | "claude-hooks"
+  | "cursor-hooks"
+  | "windsurf-hooks"
+  | "gemini-cli-hooks"
+  | "copilot-hooks"
+  | "opencode-hooks"
+  | "pi-hooks";
 
 const sourceRevealTargets: Record<string, RevealTarget> = {
   codex: "codex-hooks",
@@ -220,6 +257,12 @@ const sourceRevealTargets: Record<string, RevealTarget> = {
   antigravity: "antigravity-hooks",
   qoder: "qoder-hooks",
   claude: "claude-hooks",
+  cursor: "cursor-hooks",
+  windsurf: "windsurf-hooks",
+  "gemini-cli": "gemini-cli-hooks",
+  copilot: "copilot-hooks",
+  opencode: "opencode-hooks",
+  pi: "pi-hooks",
 };
 
 function revealTarget(source: string): RevealTarget | null {
@@ -230,7 +273,7 @@ async function reveal(target: RevealTarget) {
   try {
     await api.revealPath(target);
   } catch (error) {
-    setMessage(`无法在 Finder 中显示：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_reveal_failed", { err: String(error) }), "error");
   }
 }
 
@@ -246,7 +289,7 @@ async function savePreference(key: BooleanPreferenceKey, value: boolean) {
     await api.setPreference(key, value);
   } catch (error) {
     preferences.value[key] = previous;
-    setMessage(`保存设置失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_save_pref_failed", { err: String(error) }), "error");
   }
 }
 
@@ -259,7 +302,49 @@ async function saveTheme(theme: ThemeMode) {
   } catch (error) {
     preferences.value.theme = previous;
     applyDocumentTheme(previous);
-    setMessage(`保存外观设置失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_save_theme_failed", { err: String(error) }), "error");
+  }
+}
+
+async function saveLocale(nextLocale: Locale) {
+  const previous = preferences.value.locale;
+  preferences.value.locale = nextLocale;
+  try {
+    await api.setLocale(nextLocale);
+  } catch (error) {
+    preferences.value.locale = previous;
+    setMessage(t(locale.value, "msg_save_locale_failed", { err: String(error) }), "error");
+  }
+}
+
+async function saveHoverMode(mode: QuotaHoverMode) {
+  const previous = preferences.value.quota_hover_mode;
+  preferences.value.quota_hover_mode = mode;
+  try {
+    await api.setQuotaHoverMode(mode);
+  } catch (error) {
+    preferences.value.quota_hover_mode = previous;
+    setMessage(t(locale.value, "msg_save_hover_failed", { err: String(error) }), "error");
+  }
+}
+
+async function checkUpdates() {
+  if (updateInfo.value?.has_update) {
+    try {
+      await api.openExternalUrl(updateInfo.value.release_url);
+    } catch (error) {
+      setMessage(t(locale.value, "msg_update_failed", { err: String(error) }), "error");
+    }
+    return;
+  }
+  checkingUpdates.value = true;
+  setMessage("");
+  try {
+    updateInfo.value = await api.checkForUpdates();
+  } catch (error) {
+    setMessage(t(locale.value, "msg_update_failed", { err: String(error) }), "error");
+  } finally {
+    checkingUpdates.value = false;
   }
 }
 
@@ -273,7 +358,7 @@ async function setAutostart(value: boolean) {
     }
     autostartEnabled.value = await isEnabled();
   } catch (error) {
-    setMessage(`登录启动设置失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_autostart_failed", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -287,13 +372,13 @@ async function setNotifications(value: boolean) {
         granted = (await requestPermission()) === "granted";
       }
       if (!granted) {
-        setMessage("系统通知权限未开启。可在 macOS 设置 → 通知 → Irisport 中允许。", "error");
+        setMessage(t(locale.value, "notif_permission_denied"), "error");
         return;
       }
     }
     await savePreference("notifications_enabled", value);
   } catch (error) {
-    setMessage(`系统通知设置失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_notif_failed", { err: String(error) }), "error");
   }
 }
 
@@ -302,13 +387,13 @@ onMounted(async () => {
   try {
     autostartEnabled.value = await isEnabled();
   } catch (error) {
-    setMessage(`读取登录启动状态失败：${String(error)}`, "error");
+    setMessage(t(locale.value, "msg_read_autostart_failed", { err: String(error) }), "error");
   }
   unlisteners.push(await listen("source-status-updated", refresh));
   unlisteners.push(await listen("preferences-updated", refreshPreferences));
   unlisteners.push(
     await listen<string>("settings-navigate", (event) => {
-      if (tabs.some((tab) => tab.id === event.payload)) {
+      if (validSections.includes(event.payload as SettingsSection)) {
         navigate(event.payload as SettingsSection);
       }
     }),
@@ -323,7 +408,7 @@ onUnmounted(() => {
 
 <template>
   <main class="settings-page">
-    <nav class="settings-tabs" aria-label="设置分类" role="tablist">
+    <nav class="settings-tabs" :aria-label="t(locale, 'settings_tabs_aria')" role="tablist">
       <button
         v-for="tab in tabs"
         :key="tab.id"
@@ -347,46 +432,132 @@ onUnmounted(() => {
       <section v-if="section === 'general'" class="settings-section" role="tabpanel">
         <div class="settings-list">
           <div class="settings-item theme-row">
-            <span class="toggle-label">外观</span>
-            <div class="theme-segmented" role="radiogroup" aria-label="外观">
-              <button
-                v-for="opt in themeOptions"
-                :key="opt.id"
-                class="theme-option"
-                :class="{ active: preferences.theme === opt.id }"
-                type="button"
-                role="radio"
-                :aria-checked="preferences.theme === opt.id"
-                @click="saveTheme(opt.id)"
+            <span class="toggle-label">{{ t(locale, "appearance") }}</span>
+            <div class="settings-select-wrap">
+              <select
+                class="settings-select"
+                :aria-label="t(locale, 'appearance')"
+                :value="preferences.theme"
+                @change="saveTheme(($event.target as HTMLSelectElement).value as ThemeMode)"
               >
-                {{ opt.label }}
-              </button>
+                <option v-for="opt in themeOptions" :key="opt.id" :value="opt.id">
+                  {{ opt.label }}
+                </option>
+              </select>
+              <svg class="settings-select-chevron" viewBox="0 0 12 12" aria-hidden="true">
+                <path
+                  d="M3.5 4.75L6 2.25L8.5 4.75M3.5 7.25L6 9.75L8.5 7.25"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.35"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </div>
+          </div>
+          <div class="settings-item theme-row">
+            <span class="toggle-label">{{ t(locale, "language") }}</span>
+            <div class="settings-select-wrap">
+              <select
+                class="settings-select"
+                :aria-label="t(locale, 'language')"
+                :value="preferences.locale"
+                @change="saveLocale(($event.target as HTMLSelectElement).value as Locale)"
+              >
+                <option v-for="opt in localeOptions" :key="opt.id" :value="opt.id">
+                  {{ opt.label }}
+                </option>
+              </select>
+              <svg class="settings-select-chevron" viewBox="0 0 12 12" aria-hidden="true">
+                <path
+                  d="M3.5 4.75L6 2.25L8.5 4.75M3.5 7.25L6 9.75L8.5 7.25"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.35"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
+            </div>
+          </div>
+          <div class="settings-item theme-row">
+            <span class="toggle-label">{{ t(locale, "hover_display") }}</span>
+            <div class="settings-select-wrap">
+              <select
+                class="settings-select"
+                :aria-label="t(locale, 'hover_display')"
+                :value="preferences.quota_hover_mode"
+                @change="saveHoverMode(($event.target as HTMLSelectElement).value as QuotaHoverMode)"
+              >
+                <option v-for="opt in hoverOptions" :key="opt.id" :value="opt.id">
+                  {{ opt.label }}
+                </option>
+              </select>
+              <svg class="settings-select-chevron" viewBox="0 0 12 12" aria-hidden="true">
+                <path
+                  d="M3.5 4.75L6 2.25L8.5 4.75M3.5 7.25L6 9.75L8.5 7.25"
+                  fill="none"
+                  stroke="currentColor"
+                  stroke-width="1.35"
+                  stroke-linecap="round"
+                  stroke-linejoin="round"
+                />
+              </svg>
             </div>
           </div>
           <ToggleRow
-            label="登录时启动"
+            :label="t(locale, 'compact_panel')"
+            :model-value="preferences.compact_panel"
+            @change="savePreference('compact_panel', $event)"
+          />
+          <ToggleRow
+            :label="t(locale, 'global_shortcut')"
+            :model-value="preferences.global_shortcut_enabled"
+            @change="savePreference('global_shortcut_enabled', $event)"
+          />
+          <ToggleRow
+            :label="t(locale, 'launch_at_login')"
             :model-value="autostartEnabled"
             :disabled="busy"
             @change="setAutostart"
           />
           <ToggleRow
-            label="显示未读数量"
+            :label="t(locale, 'show_unread_count')"
             :model-value="preferences.show_unread_count"
             @change="savePreference('show_unread_count', $event)"
           />
         </div>
         <div class="settings-list compact-list">
           <div class="settings-item">
-            <span>运行平台</span>
+            <span>{{ t(locale, "platform") }}</span>
             <span>macOS</span>
           </div>
           <div class="settings-item">
-            <span>界面语言</span>
-            <span>简体中文</span>
+            <span>{{ t(locale, "app_data") }}</span>
+            <button class="button secondary" @click="reveal('app-data')">
+              {{ t(locale, "show_in_finder") }}
+            </button>
           </div>
           <div class="settings-item">
-            <span>应用数据</span>
-            <button class="button secondary" @click="reveal('app-data')">在 Finder 中显示</button>
+            <span>{{ t(locale, "version") }}</span>
+            <div class="version-actions">
+              <span class="version-number">v{{ status?.version ?? "0.1.0" }}</span>
+              <button
+                class="button"
+                :class="{ primary: updateInfo?.has_update, secondary: !updateInfo?.has_update }"
+                type="button"
+                :disabled="checkingUpdates"
+                @click="checkUpdates"
+              >
+                <template v-if="checkingUpdates">{{ t(locale, "checking_updates") }}</template>
+                <template v-else-if="updateInfo?.has_update">
+                  {{ t(locale, "download_update", { version: updateInfo.latest_version ?? "" }) }}
+                </template>
+                <template v-else-if="updateInfo">{{ t(locale, "up_to_date") }}</template>
+                <template v-else>{{ t(locale, "check_updates") }}</template>
+              </button>
+            </div>
           </div>
         </div>
       </section>
@@ -394,18 +565,23 @@ onUnmounted(() => {
       <section v-else-if="section === 'notifications'" class="settings-section" role="tabpanel">
         <div class="settings-list">
           <ToggleRow
-            label="完成时显示系统通知"
+            :label="t(locale, 'notif_dnd')"
+            :model-value="preferences.dnd_enabled"
+            @change="savePreference('dnd_enabled', $event)"
+          />
+          <ToggleRow
+            :label="t(locale, 'notif_enable')"
             :model-value="preferences.notifications_enabled"
             @change="setNotifications"
           />
           <ToggleRow
-            label="播放通知声音"
+            :label="t(locale, 'notif_sound')"
             :model-value="preferences.notification_sound"
             :disabled="!preferences.notifications_enabled"
             @change="savePreference('notification_sound', $event)"
           />
           <ToggleRow
-            label="在通知中显示任务摘录"
+            :label="t(locale, 'notif_excerpt')"
             :model-value="preferences.show_excerpt_in_notification"
             :disabled="!preferences.notifications_enabled"
             @change="savePreference('show_excerpt_in_notification', $event)"
@@ -424,7 +600,7 @@ onUnmounted(() => {
                 @click="showAddMenu = !showAddMenu"
               >
                 <AppIcon name="plus" />
-                <span>添加</span>
+                <span>{{ t(locale, "add_source") }}</span>
               </button>
               <div v-if="showAddMenu" class="add-source-menu" role="menu">
                 <button
@@ -439,7 +615,9 @@ onUnmounted(() => {
                   <SourceIcon :source="source.source" />
                   <span class="add-source-copy">
                     <span class="item-title">{{ source.label }}</span>
-                    <span class="item-sub">{{ source.installed ? "本机已安装" : "未检测到应用" }}</span>
+                    <span class="item-sub">
+                      {{ t(locale, source.installed ? "source_installed" : "source_not_installed") }}
+                    </span>
                   </span>
                 </button>
               </div>
@@ -464,13 +642,13 @@ onUnmounted(() => {
             </button>
           </div>
           <div v-else class="settings-list empty-sources">
-            <p class="empty-sources-text">暂无已启用的来源，点右上角「+ 添加」。</p>
+            <p class="empty-sources-text">{{ t(locale, "sources_empty") }}</p>
           </div>
         </template>
 
         <template v-else>
           <button class="back-button" type="button" @click="selectedSource = null">
-            <AppIcon name="chevron-left" />所有来源
+            <AppIcon name="chevron-left" />{{ t(locale, "sources_back") }}
           </button>
           <header class="source-detail-head">
             <SourceIcon :source="activeSource.source" />
@@ -484,28 +662,46 @@ onUnmounted(() => {
 
           <div class="settings-list compact-list">
             <div class="settings-item">
-              <span>完成结果</span>
-              <span>{{ activeSource.supports_completion ? "支持自动接收" : "等待官方事件接口" }}</span>
+              <span>{{ t(locale, "cap_completion") }}</span>
+              <span>{{ t(locale, activeSource.supports_completion ? "cap_completion_yes" : "cap_completion_no") }}</span>
             </div>
             <div class="settings-item">
-              <span>原会话回跳</span>
-              <span>{{ activeSource.supports_open ? "支持" : "暂不支持" }}</span>
+              <span>{{ t(locale, "cap_jump") }}</span>
+              <span>{{ t(locale, activeSource.supports_open ? "cap_jump_yes" : "cap_jump_no") }}</span>
             </div>
             <div class="settings-item">
-              <span>已读方式</span>
-              <span>{{ activeSource.supports_auto_read ? "原应用已读状态" : "不可用" }}</span>
+              <span>{{ t(locale, "cap_read_sync") }}</span>
+              <span>{{ t(locale, activeSource.supports_auto_read ? "cap_read_sync_yes" : "cap_read_sync_no") }}</span>
             </div>
           </div>
 
           <template v-if="activeSource.supports_completion">
-            <h2 class="group-title">接入状态</h2>
+            <h2 class="group-title">{{ t(locale, "status_group_title") }}</h2>
             <div class="settings-list compact-list">
-              <div class="settings-item"><span>配置</span><span>{{ activeSource.configured ? "已写入" : "未写入" }}</span></div>
-              <div class="settings-item"><span>Hook 程序</span><span>{{ activeSource.runtime_ready ? "存在且可执行" : "缺失或不可执行" }}</span></div>
-              <div class="settings-item"><span>接入验证</span><span>{{ activeSource.verified_current ? "当前配置已收到真实事件" : "等待当前配置的真实事件" }}</span></div>
-              <div class="settings-item"><span>最近事件</span><span>{{ lastEvent(activeSource) }}</span></div>
-              <div class="settings-item"><span>本次检查</span><span>{{ formatRelative(activeSource.checked_at) }}</span></div>
-              <div class="settings-item"><span>未通过校验</span><span>{{ activeSource.rejected_count }}</span></div>
+              <div class="settings-item">
+                <span>{{ t(locale, "status_config") }}</span>
+                <span>{{ t(locale, activeSource.configured ? "status_config_yes" : "status_config_no") }}</span>
+              </div>
+              <div class="settings-item">
+                <span>{{ t(locale, "status_hook") }}</span>
+                <span>{{ t(locale, activeSource.runtime_ready ? "status_hook_yes" : "status_hook_no") }}</span>
+              </div>
+              <div class="settings-item">
+                <span>{{ t(locale, "status_verified") }}</span>
+                <span>{{ t(locale, activeSource.verified_current ? "status_verified_yes" : "status_verified_no") }}</span>
+              </div>
+              <div class="settings-item">
+                <span>{{ t(locale, "status_last_event") }}</span>
+                <span>{{ lastEvent(activeSource) }}</span>
+              </div>
+              <div class="settings-item">
+                <span>{{ t(locale, "status_checked_at") }}</span>
+                <span>{{ formatRelative(activeSource.checked_at, locale) }}</span>
+              </div>
+              <div class="settings-item">
+                <span>{{ t(locale, "status_rejected") }}</span>
+                <span>{{ activeSource.rejected_count }}</span>
+              </div>
             </div>
           </template>
 
@@ -516,7 +712,7 @@ onUnmounted(() => {
               :disabled="busy"
               @click="checkSources"
             >
-              重新检查
+              {{ t(locale, "btn_recheck") }}
             </button>
             <button
               v-if="activeSource.supports_completion && !activeSource.configured"
@@ -524,7 +720,7 @@ onUnmounted(() => {
               :disabled="busy || !activeSource.installed"
               @click="install(activeSource)"
             >
-              连接 {{ activeSource.label }}
+              {{ t(locale, "btn_connect", { label: activeSource.label }) }}
             </button>
             <button
               v-if="activeSource.update_available"
@@ -532,7 +728,7 @@ onUnmounted(() => {
               :disabled="busy"
               @click="install(activeSource)"
             >
-              更新 Hooks
+              {{ t(locale, "btn_update_hooks") }}
             </button>
             <button
               v-if="activeSource.supports_completion && activeSource.configured"
@@ -540,33 +736,33 @@ onUnmounted(() => {
               :disabled="busy"
               @click="uninstall(activeSource)"
             >
-              断开连接
+              {{ t(locale, "btn_disconnect") }}
             </button>
             <button class="button" :disabled="!activeSource.installed" @click="openSource(activeSource)">
-              {{ activeSource.source === 'codex' ? '打开 ChatGPT 设置' : `打开 ${activeSource.label}` }}
+              {{ activeSource.source === 'codex' ? t(locale, 'btn_open_codex_settings') : t(locale, 'btn_open_source', { label: activeSource.label }) }}
             </button>
             <button
               v-if="revealTarget(activeSource.source)"
               class="button"
               @click="revealSourceConfig(activeSource.source)"
             >
-              显示配置
+              {{ t(locale, "btn_reveal_config") }}
             </button>
             <button class="button secondary" :disabled="busy" @click="removeSource(activeSource)">
-              从列表移除
+              {{ t(locale, "btn_remove_source") }}
             </button>
           </div>
           <p v-if="activeSource.issue" class="settings-note warn">
             {{ activeSource.issue }}
           </p>
           <p v-if="activeSource.update_available" class="settings-note">
-            有新的任务状态规则，更新后请在原应用重新信任 hooks。
+            {{ t(locale, "note_update_hooks") }}
           </p>
           <p v-if="!activeSource.installed" class="settings-note warn">
-            未检测到 {{ activeSource.label }} 应用。
+            {{ t(locale, "note_not_installed", { label: activeSource.label }) }}
           </p>
           <p v-else-if="activeSource.configured && !activeSource.verified_current" class="settings-note warn">
-            尚未收到真实事件，请新开会话发送一次任务。
+            {{ t(locale, "note_unverified") }}
           </p>
         </template>
       </section>

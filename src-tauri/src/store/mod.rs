@@ -5,6 +5,10 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
+mod schema;
+#[cfg(test)]
+mod tests;
+
 
 pub type StoreResult<T> = Result<T, String>;
 
@@ -87,19 +91,19 @@ impl Store {
         let version: i64 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .map_err(|error| error.to_string())?;
-        if version < 3 && table_exists(&conn, "sessions")? {
-            migrate_v3(&mut conn)?;
+        if version < 3 && schema::table_exists(&conn, "sessions")? {
+            schema::migrate_v3(&mut conn)?;
         } else if version == 3 {
-            migrate_v4(&mut conn)?;
-            migrate_v5(&mut conn)?;
-            migrate_v6(&mut conn)?;
+            schema::migrate_v4(&mut conn)?;
+            schema::migrate_v5(&mut conn)?;
+            schema::migrate_v6(&mut conn)?;
         } else if version == 4 {
-            migrate_v5(&mut conn)?;
-            migrate_v6(&mut conn)?;
+            schema::migrate_v5(&mut conn)?;
+            schema::migrate_v6(&mut conn)?;
         } else if version == 5 {
-            migrate_v6(&mut conn)?;
+            schema::migrate_v6(&mut conn)?;
         } else {
-            create_schema(&conn)?;
+            schema::create_schema(&conn)?;
         }
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -113,6 +117,7 @@ impl Store {
     pub fn apply(&self, event: &HookEvent) -> StoreResult<bool> {
         let kind = match event.event.as_str() {
             "UserPromptSubmit" | "TurnStarted" => "prompt",
+            "Waiting" => "waiting",
             "Stop" => "stop",
             "Notification" => "background",
             "StopFailure" | "Interrupt" => "end",
@@ -172,7 +177,7 @@ impl Store {
                        cwd = COALESCE(excluded.cwd, sessions.cwd),
                        client_type = COALESCE(excluded.client_type, sessions.client_type),
                        last_prompt_at = CASE
-                         WHEN ?9 = 1 AND sessions.state = 'running'
+                         WHEN ?9 = 1 AND sessions.state IN ('running', 'waiting')
                            THEN COALESCE(sessions.last_prompt_at, excluded.last_prompt_at)
                          ELSE excluded.last_prompt_at
                        END,
@@ -208,6 +213,30 @@ impl Store {
                     .map_err(|error| error.to_string())?;
                 }
             }
+            "waiting" => {
+                let updated = tx
+                    .execute(
+                        "UPDATE sessions SET
+                           state = 'waiting',
+                           unread = 0,
+                           updated_at = ?3
+                         WHERE source = ?1 AND session_id = ?2
+                           AND state = 'running'
+                           AND (?4 = 1 OR sessions.active_turn_id IS NULL OR sessions.active_turn_id = ?5)",
+                        params![
+                            source,
+                            event.session_id,
+                            event.t,
+                            allow_any_turn,
+                            event.turn_id
+                        ],
+                    )
+                    .map_err(|error| error.to_string())?;
+                if updated == 0 {
+                    tx.commit().map_err(|error| error.to_string())?;
+                    return Ok(false);
+                }
+            }
             "stop" => {
                 let changed = tx.execute(
                     "INSERT INTO sessions(
@@ -225,7 +254,7 @@ impl Store {
                        state = 'completed',
                        active_turn_id = excluded.active_turn_id,
                        updated_at = excluded.updated_at
-                     WHERE sessions.state = 'running'
+                     WHERE sessions.state IN ('running', 'waiting')
                        AND (sessions.active_turn_id IS NULL
                             OR sessions.active_turn_id = excluded.active_turn_id
                             OR ?8 = 1)",
@@ -269,7 +298,7 @@ impl Store {
                        state = excluded.state,
                        active_turn_id = excluded.active_turn_id,
                        updated_at = excluded.updated_at
-                     WHERE sessions.state = 'running'
+                     WHERE sessions.state IN ('running', 'waiting')
                        AND (sessions.active_turn_id IS NULL
                             OR sessions.active_turn_id = excluded.active_turn_id
                             OR ?9 = 1)",
@@ -300,7 +329,7 @@ impl Store {
                     tx.execute(
                         "UPDATE sessions SET state = 'running', updated_at = ?1
                          WHERE source = ?2 AND session_id = ?3
-                           AND state IN ('running', 'failed')",
+                           AND state IN ('running', 'waiting', 'failed')",
                         params![event.t, source, event.session_id],
                     )
                     .map_err(|error| error.to_string())?;
@@ -310,7 +339,7 @@ impl Store {
                 let running: Option<i64> = tx
                     .query_row(
                         "SELECT 1 FROM sessions
-                         WHERE source = ?1 AND session_id = ?2 AND state = 'running'",
+                         WHERE source = ?1 AND session_id = ?2 AND state IN ('running', 'waiting')",
                         params![source, event.session_id],
                         |row| row.get(0),
                     )
@@ -337,7 +366,7 @@ impl Store {
             _ => {}
         }
 
-        if matches!(kind, "prompt" | "stop" | "end") {
+        if matches!(kind, "prompt" | "waiting" | "stop" | "end") {
             tx.execute(
                 "DELETE FROM meta WHERE key = ?1",
                 params![model_failure_key(&source, &event.session_id)],
@@ -379,7 +408,8 @@ impl Store {
                 "SELECT source, session_id, session_title, prompt_excerpt, last_prompt_at,
                         last_result_at, result_seq, unread, state, updated_at
                  FROM sessions
-                 WHERE state = 'running' OR (unread = 1 AND state != 'running')
+                 WHERE state IN ('running', 'waiting')
+                    OR (unread = 1 AND state NOT IN ('running', 'waiting'))
                  ORDER BY updated_at DESC",
             )
             .map_err(|error| error.to_string())?;
@@ -403,7 +433,7 @@ impl Store {
                     last_result_at,
                     result_seq: row.get(6)?,
                     unread: row.get::<_, i64>(7)? != 0,
-                    pending: state == "running",
+                    pending: matches!(state.as_str(), "running" | "waiting"),
                     state,
                     updated_at: row.get(9)?,
                 })
@@ -417,7 +447,9 @@ impl Store {
     pub fn count_unread(&self) -> StoreResult<i64> {
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT COUNT(*) FROM sessions WHERE unread = 1 AND state != 'running'",
+            "SELECT COUNT(*) FROM sessions
+             WHERE (unread = 1 AND state NOT IN ('running', 'waiting'))
+                OR state = 'waiting'",
             [],
             |row| row.get(0),
         )
@@ -442,7 +474,7 @@ impl Store {
             .prepare(
                 "SELECT source, session_id, COALESCE(last_prompt_at, updated_at)
                  FROM sessions
-                 WHERE state = 'running'",
+                 WHERE state IN ('running', 'waiting')",
             )
             .map_err(|error| error.to_string())?;
         let rows = statement
@@ -522,14 +554,15 @@ impl Store {
                 "SELECT session_id, state, COALESCE(last_prompt_at, updated_at),
                         COALESCE(last_result_at, updated_at)
                  FROM sessions
-                 WHERE source = 'antigravity' AND (state = 'running' OR unread = 1)",
+                 WHERE source = 'antigravity'
+                   AND (state IN ('running', 'waiting') OR unread = 1)",
             )
             .map_err(|error| error.to_string())?;
         let rows = statement
             .query_map([], |row| {
                 Ok((
                     row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)? == "running",
+                    matches!(row.get::<_, String>(1)?.as_str(), "running" | "waiting"),
                     row.get::<_, i64>(2)?,
                     row.get::<_, i64>(3)?,
                 ))
@@ -615,7 +648,7 @@ impl Store {
                     last_result_at,
                     result_seq: row.get(6)?,
                     unread: row.get::<_, i64>(7)? != 0,
-                    pending: state == "running",
+                    pending: matches!(state.as_str(), "running" | "waiting"),
                     state,
                     updated_at: row.get(9)?,
                 })
@@ -646,6 +679,45 @@ impl Store {
         .map_err(|error| error.to_string())
     }
 
+    pub fn set_session_waiting(
+        &self,
+        source: &str,
+        session_id: &str,
+        now: i64,
+    ) -> StoreResult<Option<SessionView>> {
+        let source = sources::canonical(source).to_string();
+        let updated = {
+            let conn = self.lock()?;
+            conn.execute(
+                "UPDATE sessions SET state = 'waiting', updated_at = ?1
+                 WHERE source = ?2 AND session_id = ?3 AND state = 'running'",
+                params![now, source, session_id],
+            )
+            .map_err(|error| error.to_string())?
+        };
+        if updated == 0 {
+            return Ok(None);
+        }
+        self.session_view_any(&source, session_id)
+    }
+
+    pub fn resume_waiting_session(
+        &self,
+        source: &str,
+        session_id: &str,
+        now: i64,
+    ) -> StoreResult<bool> {
+        let conn = self.lock()?;
+        let updated = conn
+            .execute(
+                "UPDATE sessions SET state = 'running', updated_at = ?1
+                 WHERE source = ?2 AND session_id = ?3 AND state = 'waiting'",
+                params![now, sources::canonical(source), session_id],
+            )
+            .map_err(|error| error.to_string())?;
+        Ok(updated > 0)
+    }
+
     pub fn mark_interrupted_session(
         &self,
         source: &str,
@@ -656,7 +728,7 @@ impl Store {
         let updated = conn
             .execute(
                 "UPDATE sessions SET state = 'interrupted', updated_at = ?1
-                 WHERE source = ?2 AND session_id = ?3 AND state = 'running'
+                 WHERE source = ?2 AND session_id = ?3 AND state IN ('running', 'waiting')
                    AND COALESCE(last_prompt_at, 0) <= ?1",
                 params![ended_at, sources::canonical(source), session_id],
             )
@@ -680,7 +752,7 @@ impl Store {
                 "UPDATE sessions SET
                    state = 'completed', last_result_at = ?1, result_seq = result_seq + 1,
                    unread = ?4, opened_at = NULL, updated_at = ?1
-                 WHERE source = ?2 AND session_id = ?3 AND state = 'running'
+                 WHERE source = ?2 AND session_id = ?3 AND state IN ('running', 'waiting')
                    AND COALESCE(last_prompt_at, 0) <= ?1",
                 params![ended_at, source, session_id, unread],
             )
@@ -708,7 +780,7 @@ impl Store {
             .execute(
                 "UPDATE sessions SET unread = 1, opened_at = NULL, updated_at = ?1
                  WHERE source = ?2 AND session_id = ?3
-                   AND unread = 0 AND state != 'running'",
+                   AND unread = 0 AND state NOT IN ('running', 'waiting')",
                 params![now_ms(), source, session_id],
             )
             .map_err(|error| error.to_string())?;
@@ -756,7 +828,7 @@ impl Store {
             return Ok(false);
         };
 
-        if state == "running" {
+        if matches!(state.as_str(), "running" | "waiting") {
             let now = now_ms();
             let mut conn = self.lock()?;
             let tx = conn.transaction().map_err(|error| error.to_string())?;
@@ -765,7 +837,7 @@ impl Store {
                     "UPDATE sessions
                      SET state = 'interrupted', unread = 0, opened_at = ?1,
                          dismissed_at = ?1, updated_at = ?1
-                     WHERE source = ?2 AND session_id = ?3 AND state = 'running'",
+                     WHERE source = ?2 AND session_id = ?3 AND state IN ('running', 'waiting')",
                     params![now, source, session_id],
                 )
                 .map_err(|error| error.to_string())?;
@@ -803,6 +875,17 @@ impl Store {
         Ok(false)
     }
 
+    pub fn dismiss_all_sessions(&self) -> StoreResult<usize> {
+        let sessions = self.list_sessions()?;
+        let mut count = 0;
+        for session in sessions {
+            if self.dismiss_session(&session.source, &session.session_id)? {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
     fn mark_seen_sessions_inner(
         &self,
         sessions: &[(String, String)],
@@ -834,7 +917,7 @@ impl Store {
                     .query_row(
                         "SELECT 1 FROM sessions
                          WHERE source = ?1 AND session_id = ?2
-                           AND unread = 1 AND state != 'running'",
+                           AND unread = 1 AND state NOT IN ('running', 'waiting')",
                         params![source, session_id],
                         |row| row.get(0),
                     )
@@ -890,7 +973,7 @@ impl Store {
                 .execute(
                     "UPDATE sessions SET unread = 0, opened_at = ?1
                      WHERE source = ?2 AND session_id = ?3
-                       AND unread = 1 AND state != 'running'",
+                       AND unread = 1 AND state NOT IN ('running', 'waiting')",
                     params![now, source, session_id],
                 )
                 .map_err(|error| error.to_string())?;
@@ -957,7 +1040,7 @@ impl Store {
             let updated = tx
                 .execute(
                     "UPDATE sessions SET state = 'failed', updated_at = ?1
-                     WHERE source = ?2 AND session_id = ?3 AND state = 'running'",
+                     WHERE source = ?2 AND session_id = ?3 AND state IN ('running', 'waiting')",
                     params![pending.failed_at, source, session_id],
                 )
                 .map_err(|error| error.to_string())?;
@@ -1310,763 +1393,9 @@ pub fn external_unread_key(source: &str, session_id: &str) -> String {
     )
 }
 
-fn table_exists(conn: &Connection, name: &str) -> StoreResult<bool> {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
-        params![name],
-        |row| row.get(0),
-    )
-    .map_err(|error| error.to_string())
-}
-
-fn create_schema(conn: &Connection) -> StoreResult<()> {
-    conn.execute_batch(
-        "CREATE TABLE IF NOT EXISTS sessions (
-           source TEXT NOT NULL,
-           session_id TEXT NOT NULL,
-           session_title TEXT,
-           prompt_excerpt TEXT,
-           cwd TEXT,
-           client_type TEXT,
-           last_prompt_at INTEGER,
-           last_result_at INTEGER,
-           result_seq INTEGER NOT NULL DEFAULT 0,
-           unread INTEGER NOT NULL DEFAULT 0,
-           opened_at INTEGER,
-           dismissed_at INTEGER,
-           state TEXT NOT NULL DEFAULT 'completed',
-           active_turn_id TEXT,
-           activity TEXT,
-           updated_at INTEGER NOT NULL,
-           PRIMARY KEY(source, session_id)
-         );
-         CREATE TABLE IF NOT EXISTS events (
-           id INTEGER PRIMARY KEY AUTOINCREMENT,
-           source TEXT NOT NULL,
-           session_id TEXT NOT NULL,
-           turn_id TEXT NOT NULL,
-           kind TEXT NOT NULL,
-           processed_at INTEGER NOT NULL,
-           UNIQUE(source, session_id, turn_id, kind)
-         );
-         CREATE TABLE IF NOT EXISTS handled_turns (
-           source TEXT NOT NULL,
-           session_id TEXT NOT NULL,
-           turn_id TEXT NOT NULL,
-           handled_at INTEGER NOT NULL,
-           PRIMARY KEY(source, session_id, turn_id)
-         );
-         CREATE INDEX IF NOT EXISTS idx_handled_turns_at
-           ON handled_turns(handled_at);
-         CREATE TABLE IF NOT EXISTS meta (
-           key TEXT PRIMARY KEY,
-           value TEXT NOT NULL
-         );
-         PRAGMA user_version = 6;",
-    )
-    .map_err(|error| error.to_string())
-}
-
-fn migrate_v3(conn: &mut Connection) -> StoreResult<()> {
-    let tx = conn.transaction().map_err(|error| error.to_string())?;
-    tx.execute_batch(
-        "ALTER TABLE sessions RENAME TO sessions_v2;
-         ALTER TABLE events RENAME TO events_v2;
-         ALTER TABLE handled_turns RENAME TO handled_turns_v2;",
-    )
-    .map_err(|error| error.to_string())?;
-    create_schema(&tx)?;
-    tx.execute_batch(
-        "INSERT INTO sessions(
-           source, session_id, prompt_excerpt, last_prompt_at, last_result_at,
-           result_seq, unread, opened_at, updated_at
-         )
-         SELECT CASE WHEN source = 'desktop' THEN 'codex' ELSE source END,
-                session_id, prompt_excerpt, last_prompt_at, last_result_at,
-                result_seq, unread, opened_at, updated_at
-         FROM sessions_v2;
-         INSERT INTO events(source, session_id, turn_id, kind, processed_at)
-         SELECT 'codex', session_id, turn_id, kind, processed_at FROM events_v2;
-         INSERT INTO handled_turns(source, session_id, turn_id, handled_at)
-         SELECT 'codex', session_id, turn_id, handled_at FROM handled_turns_v2;
-         INSERT OR REPLACE INTO meta(key, value)
-         SELECT 'last_event_at:codex', value FROM meta WHERE key = 'last_event_at';
-         INSERT OR REPLACE INTO meta(key, value)
-         SELECT 'access_verified_at:codex', value FROM meta WHERE key = 'access_verified_at';
-         INSERT OR REPLACE INTO meta(key, value)
-         SELECT 'rejected_count:codex', value FROM meta WHERE key = 'rejected_count';
-         UPDATE sessions SET state = 'running', activity = '正在处理当前请求'
-         WHERE COALESCE(last_prompt_at, 0) > COALESCE(last_result_at, 0);
-         DROP TABLE sessions_v2;
-         DROP TABLE events_v2;
-         DROP TABLE handled_turns_v2;",
-    )
-    .map_err(|error| error.to_string())?;
-    tx.commit().map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn migrate_v4(conn: &mut Connection) -> StoreResult<()> {
-    let tx = conn.transaction().map_err(|error| error.to_string())?;
-    tx.execute_batch(
-        "ALTER TABLE sessions ADD COLUMN state TEXT NOT NULL DEFAULT 'completed';
-         ALTER TABLE sessions ADD COLUMN activity TEXT;
-         UPDATE sessions SET state = 'running', activity = '正在处理当前请求'
-         WHERE COALESCE(last_prompt_at, 0) > COALESCE(last_result_at, 0);
-         PRAGMA user_version = 4;",
-    )
-    .map_err(|error| error.to_string())?;
-    tx.commit().map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn migrate_v5(conn: &mut Connection) -> StoreResult<()> {
-    let tx = conn.transaction().map_err(|error| error.to_string())?;
-    tx.execute_batch(
-        "ALTER TABLE sessions ADD COLUMN dismissed_at INTEGER;
-         PRAGMA user_version = 5;",
-    )
-    .map_err(|error| error.to_string())?;
-    tx.commit().map_err(|error| error.to_string())?;
-    Ok(())
-}
-
-fn migrate_v6(conn: &mut Connection) -> StoreResult<()> {
-    let tx = conn.transaction().map_err(|error| error.to_string())?;
-    tx.execute_batch(
-        "ALTER TABLE sessions ADD COLUMN active_turn_id TEXT;
-         UPDATE sessions SET active_turn_id = (
-           SELECT turn_id FROM events
-           WHERE events.source = sessions.source
-             AND events.session_id = sessions.session_id
-             AND kind = 'prompt'
-           ORDER BY processed_at DESC, rowid DESC LIMIT 1
-         );
-         PRAGMA user_version = 6;",
-    )
-    .map_err(|error| error.to_string())?;
-    tx.commit().map_err(|error| error.to_string())?;
-    Ok(())
-}
-
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_millis() as i64)
         .unwrap_or(0)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn store() -> Store {
-        Store::init(Connection::open_in_memory().unwrap()).unwrap()
-    }
-
-    fn event(kind: &str, session: &str, turn: &str, t: i64) -> HookEvent {
-        source_event("desktop", kind, session, turn, t)
-    }
-
-    fn source_event(source: &str, kind: &str, session: &str, turn: &str, t: i64) -> HookEvent {
-        HookEvent {
-            t,
-            event: kind.to_string(),
-            session_id: session.to_string(),
-            turn_id: turn.to_string(),
-            source: source.to_string(),
-            prompt: Some("帮我整理发布清单并且检查所有阻塞项".to_string()),
-            session_title: Some("整理发布清单".to_string()),
-            cwd: Some("/tmp/project".to_string()),
-            client_type: Some("test".to_string()),
-        }
-    }
-
-    fn seen(source: &str, session: &str) -> (String, String) {
-        (source.to_string(), session.to_string())
-    }
-
-    fn set_opened_at(store: &Store, source: &str, session: &str, value: i64) {
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sessions SET opened_at = ?1 WHERE source = ?2 AND session_id = ?3",
-                params![value, source, session],
-            )
-            .unwrap();
-    }
-
-    #[test]
-    fn prompt_then_stop_shows_in_list() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        let running = store.list_sessions().unwrap();
-        assert_eq!(running.len(), 1);
-        assert_eq!(running[0].state, "running");
-        assert!(!running[0].unread);
-        store.apply(&event("Stop", "s1", "t1", 200)).unwrap();
-        let sessions = store.list_sessions().unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].result_seq, 1);
-        assert_eq!(sessions[0].source, "codex");
-        assert_eq!(sessions[0].session_title.as_deref(), Some("整理发布清单"));
-    }
-
-    #[test]
-    fn same_session_id_from_two_sources_stays_separate() {
-        let store = store();
-        store.apply(&event("Stop", "shared", "c1", 100)).unwrap();
-        store
-            .apply(&source_event("kimi-code", "Stop", "shared", "k1", 200))
-            .unwrap();
-        store.mark_external_unread("kimi-code", "shared").unwrap();
-        let sessions = store.list_sessions().unwrap();
-        assert_eq!(sessions.len(), 2);
-        store
-            .mark_seen_sessions(&[seen("kimi-code", "shared")])
-            .unwrap();
-        let remaining = store.list_sessions().unwrap();
-        assert_eq!(remaining.len(), 1);
-        assert_eq!(remaining[0].source, "codex");
-    }
-
-    #[test]
-    fn interrupted_session_stops_running_without_becoming_a_result() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store.apply(&event("Interrupt", "s1", "t1", 200)).unwrap();
-        assert!(store.list_sessions().unwrap().is_empty());
-        assert_eq!(store.count_unread().unwrap(), 0);
-    }
-
-    #[test]
-    fn running_session_cannot_be_marked_seen() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sessions SET unread = 1 WHERE source = 'codex' AND session_id = 's1'",
-                [],
-            )
-            .unwrap();
-        assert_eq!(store.mark_seen_sessions(&[seen("codex", "s1")]).unwrap(), 0);
-        let sessions = store.list_sessions().unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].state, "running");
-        assert!(sessions[0].unread);
-    }
-
-    #[test]
-    fn model_failure_finalizes_only_after_grace() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store
-            .apply(&event("ModelRequestFailed", "s1", "t1", 200))
-            .unwrap();
-        assert_eq!(store.finalize_model_failures(5_199).unwrap(), 0);
-        assert_eq!(store.list_sessions().unwrap()[0].state, "running");
-        assert_eq!(store.finalize_model_failures(5_200).unwrap(), 1);
-        assert!(store.list_sessions().unwrap().is_empty());
-        assert_eq!(store.count_unread().unwrap(), 0);
-    }
-
-    #[test]
-    fn new_model_attempt_cancels_pending_failure() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store
-            .apply(&event("ModelRequestFailed", "s1", "t1", 200))
-            .unwrap();
-        store
-            .apply(&event("PreModelRequest", "s1", "t1", 300))
-            .unwrap();
-        assert_eq!(store.finalize_model_failures(6_000).unwrap(), 0);
-        assert_eq!(store.list_sessions().unwrap()[0].state, "running");
-    }
-
-    #[test]
-    fn normal_stop_clears_pending_failure() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store
-            .apply(&event("ModelRequestFailed", "s1", "t1", 200))
-            .unwrap();
-        store.apply(&event("Stop", "s1", "t1", 300)).unwrap();
-        assert_eq!(store.finalize_model_failures(6_000).unwrap(), 0);
-        let sessions = store.list_sessions().unwrap();
-        assert_eq!(sessions[0].state, "completed");
-        assert!(sessions[0].unread);
-    }
-
-    #[test]
-    fn delayed_retry_restores_a_finalized_failure() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store
-            .apply(&event("ModelRequestFailed", "s1", "t1", 200))
-            .unwrap();
-        store.finalize_model_failures(5_200).unwrap();
-        store
-            .apply(&event("PreModelRequest", "s1", "t1", 5_300))
-            .unwrap();
-        assert_eq!(store.list_sessions().unwrap()[0].state, "running");
-    }
-
-    #[test]
-    fn previous_turn_failure_does_not_end_a_new_turn() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t2", 200))
-            .unwrap();
-        store
-            .apply(&event("ModelRequestFailed", "s1", "t1", 300))
-            .unwrap();
-        assert_eq!(store.finalize_model_failures(6_000).unwrap(), 0);
-        assert_eq!(store.list_sessions().unwrap()[0].state, "running");
-    }
-
-    #[test]
-    fn previous_turn_stop_does_not_complete_the_new_turn() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t2", 200))
-            .unwrap();
-        store.apply(&event("Stop", "s1", "t1", 300)).unwrap();
-        assert_eq!(store.list_sessions().unwrap()[0].state, "running");
-        store.apply(&event("Stop", "s1", "t2", 400)).unwrap();
-        assert_eq!(store.list_sessions().unwrap()[0].state, "completed");
-    }
-
-    #[test]
-    fn previous_turn_interrupt_does_not_cancel_the_new_turn() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t2", 200))
-            .unwrap();
-        store.apply(&event("Interrupt", "s1", "t1", 300)).unwrap();
-        assert_eq!(store.list_sessions().unwrap()[0].state, "running");
-    }
-
-    #[test]
-    fn kimi_background_notification_does_not_complete_the_main_turn() {
-        let store = store();
-        store
-            .apply(&source_event("kimi-code", "TurnStarted", "s1", "t1", 100))
-            .unwrap();
-        store
-            .apply(&source_event(
-                "kimi-code",
-                "Notification",
-                "s1",
-                "task-1",
-                200,
-            ))
-            .unwrap();
-        let sessions = store.list_sessions().unwrap();
-        assert_eq!(sessions[0].state, "running");
-        assert_eq!(sessions[0].result_seq, 0);
-        assert!(!sessions[0].unread);
-    }
-
-    #[test]
-    fn workbuddy_stop_is_accepted_without_a_source_turn_id() {
-        let store = store();
-        store
-            .apply(&source_event(
-                "workbuddy",
-                "UserPromptSubmit",
-                "s1",
-                "prompt-1",
-                100,
-            ))
-            .unwrap();
-        store
-            .apply(&source_event("workbuddy", "Stop", "s1", "stop-1", 200))
-            .unwrap();
-        assert!(store.list_sessions().unwrap().is_empty());
-        let sessions = store.workbuddy_sync_sessions().unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert!(!sessions[0].1);
-    }
-
-    #[test]
-    fn kimi_stop_is_not_blocked_by_generated_turn_ids() {
-        let store = store();
-        store
-            .apply(&source_event(
-                "kimi-code",
-                "TurnStarted",
-                "s1",
-                "turnstarted-100",
-                100,
-            ))
-            .unwrap();
-        store
-            .apply(&source_event("kimi-code", "Stop", "s1", "stop-200", 200))
-            .unwrap();
-        assert!(store.list_sessions().unwrap().is_empty());
-        assert_eq!(store.kimi_sync_sessions().unwrap().len(), 1);
-    }
-
-    #[test]
-    fn seen_session_hides_but_is_retained() {
-        let store = store();
-        store.apply(&event("Stop", "s1", "t1", 200)).unwrap();
-        assert_eq!(store.mark_seen_sessions(&[seen("codex", "s1")]).unwrap(), 1);
-        assert!(store.list_sessions().unwrap().is_empty());
-        assert_eq!(store.session_count().unwrap(), 1);
-        assert_eq!(store.count_unread().unwrap(), 0);
-    }
-
-    #[test]
-    fn duplicate_stop_after_seen_is_ignored() {
-        let store = store();
-        store.apply(&event("Stop", "s1", "t1", 200)).unwrap();
-        store.mark_seen_sessions(&[seen("codex", "s1")]).unwrap();
-        assert!(!store.apply(&event("Stop", "s1", "t1", 300)).unwrap());
-        assert!(store.list_sessions().unwrap().is_empty());
-    }
-
-    #[test]
-    fn new_turn_after_seen_reappears() {
-        let store = store();
-        store.apply(&event("Stop", "s1", "t1", 200)).unwrap();
-        store.mark_seen_sessions(&[seen("codex", "s1")]).unwrap();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t2", 300))
-            .unwrap();
-        let running = store.list_sessions().unwrap();
-        assert_eq!(running.len(), 1);
-        assert_eq!(running[0].state, "running");
-        assert!(!running[0].unread);
-        store.apply(&event("Stop", "s1", "t2", 400)).unwrap();
-        let sessions = store.list_sessions().unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].result_seq, 2);
-    }
-
-    #[test]
-    fn new_prompt_clears_previous_unread_and_keeps_tray_unlit() {
-        let store = store();
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t1", 100))
-            .unwrap();
-        store.apply(&event("Stop", "s1", "t1", 200)).unwrap();
-        assert_eq!(store.count_unread().unwrap(), 1);
-
-        store
-            .apply(&event("UserPromptSubmit", "s1", "t2", 300))
-            .unwrap();
-        let running = store.list_sessions().unwrap();
-        assert_eq!(running.len(), 1);
-        assert_eq!(running[0].state, "running");
-        assert!(!running[0].unread);
-        assert_eq!(store.count_unread().unwrap(), 0);
-
-        store.apply(&event("Stop", "s1", "t2", 400)).unwrap();
-        assert_eq!(store.count_unread().unwrap(), 1);
-    }
-
-    #[test]
-    fn prune_keeps_unread_and_pending() {
-        let store = store();
-        store.apply(&event("Stop", "unread", "t1", 200)).unwrap();
-        store
-            .apply(&event("UserPromptSubmit", "pending", "t2", 300))
-            .unwrap();
-        store.apply(&event("Stop", "pending", "t3", 400)).unwrap();
-        store
-            .apply(&event("UserPromptSubmit", "pending", "t4", 500))
-            .unwrap();
-        store
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE sessions SET opened_at = 1 WHERE source = 'codex' AND session_id = 'pending'",
-                [],
-            )
-            .unwrap();
-        assert_eq!(store.prune_seen().unwrap(), 0);
-        assert_eq!(store.session_count().unwrap(), 2);
-    }
-
-    #[test]
-    fn prune_seen_removes_old_and_excess() {
-        let store = store();
-        let recent = now_ms() - 100_000;
-        for index in 0..55 {
-            let session = format!("s{index}");
-            store
-                .apply(&event("Stop", &session, &format!("t{index}"), 1000 + index))
-                .unwrap();
-            store
-                .mark_seen_sessions(&[seen("codex", &session)])
-                .unwrap();
-            set_opened_at(&store, "codex", &session, recent + index);
-        }
-        assert_eq!(store.prune_seen().unwrap(), 5);
-        assert_eq!(store.session_count().unwrap(), 50);
-
-        store.apply(&event("Stop", "old", "t-old", 10)).unwrap();
-        store.mark_seen_sessions(&[seen("codex", "old")]).unwrap();
-        set_opened_at(&store, "codex", "old", now_ms() - SEEN_RETENTION_MS - 1);
-        assert_eq!(store.prune_seen().unwrap(), 1);
-        assert!(!store
-            .list_sessions()
-            .unwrap()
-            .iter()
-            .any(|row| row.session_id == "old"));
-    }
-
-    #[test]
-    fn list_includes_more_than_fifty_unread() {
-        let store = store();
-        for index in 0..60 {
-            store
-                .apply(&event(
-                    "Stop",
-                    &format!("s{index}"),
-                    &format!("t{index}"),
-                    1000 + index,
-                ))
-                .unwrap();
-        }
-        assert_eq!(store.list_sessions().unwrap().len(), 60);
-    }
-
-    #[test]
-    fn handled_turns_are_capped() {
-        let store = store();
-        let recent = now_ms() - 100_000;
-        {
-            let conn = store.lock().unwrap();
-            for index in 0..510 {
-                conn.execute(
-                    "INSERT INTO handled_turns(source, session_id, turn_id, handled_at)
-                     VALUES ('codex', ?1, ?2, ?3)",
-                    params![format!("s{index}"), format!("t{index}"), recent + index],
-                )
-                .unwrap();
-            }
-        }
-        store.prune_handled().unwrap();
-        let count: i64 = store
-            .lock()
-            .unwrap()
-            .query_row("SELECT COUNT(*) FROM handled_turns", [], |row| row.get(0))
-            .unwrap();
-        assert_eq!(count, 500);
-    }
-
-    #[test]
-    fn legacy_codex_rows_survive_source_migration() {
-        let conn = Connection::open_in_memory().unwrap();
-        conn.execute_batch(
-            "CREATE TABLE sessions (
-               session_id TEXT PRIMARY KEY,
-               source TEXT NOT NULL,
-               prompt_excerpt TEXT,
-               last_prompt_at INTEGER,
-               last_result_at INTEGER,
-               result_seq INTEGER NOT NULL DEFAULT 0,
-               unread INTEGER NOT NULL DEFAULT 0,
-               opened_at INTEGER,
-               updated_at INTEGER NOT NULL
-             );
-             CREATE TABLE events (
-               id INTEGER PRIMARY KEY AUTOINCREMENT,
-               session_id TEXT NOT NULL,
-               turn_id TEXT NOT NULL,
-               kind TEXT NOT NULL,
-               processed_at INTEGER NOT NULL,
-               UNIQUE(session_id, turn_id, kind)
-             );
-             CREATE TABLE handled_turns (
-               session_id TEXT NOT NULL,
-               turn_id TEXT NOT NULL,
-               handled_at INTEGER NOT NULL,
-               PRIMARY KEY(session_id, turn_id)
-             );
-             CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
-             PRAGMA user_version = 2;
-             INSERT INTO sessions(
-               session_id, source, prompt_excerpt, last_result_at,
-               result_seq, unread, updated_at
-             ) VALUES ('legacy', 'desktop', '旧任务', 100, 1, 1, 100);
-             INSERT INTO meta VALUES ('last_event_at', '100');",
-        )
-        .unwrap();
-        let store = Store::init(conn).unwrap();
-        let sessions = store.list_sessions().unwrap();
-        assert_eq!(sessions.len(), 1);
-        assert_eq!(sessions[0].source, "codex");
-        assert_eq!(sessions[0].prompt_excerpt.as_deref(), Some("旧任务"));
-        assert_eq!(
-            store.source_meta_get("codex", "last_event_at").unwrap(),
-            Some("100".to_string())
-        );
-    }
-
-    #[test]
-    fn v5_running_session_gets_its_turn_id_during_migration() {
-        let conn = Connection::open_in_memory().unwrap();
-        create_schema(&conn).unwrap();
-        conn.execute_batch(
-            "ALTER TABLE sessions DROP COLUMN active_turn_id;
-             PRAGMA user_version = 5;
-             INSERT INTO sessions(
-               source, session_id, last_prompt_at, state, updated_at
-             ) VALUES ('codex', 's1', 100, 'running', 100);
-             INSERT INTO events(source, session_id, turn_id, kind, processed_at)
-             VALUES ('codex', 's1', 't1', 'prompt', 100);",
-        )
-        .unwrap();
-        let store = Store::init(conn).unwrap();
-        let active: Option<String> = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT active_turn_id FROM sessions WHERE source = 'codex' AND session_id = 's1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(active.as_deref(), Some("t1"));
-    }
-
-    #[test]
-    fn source_status_uses_namespaced_metadata() {
-        let store = store();
-        store.apply(&event("Stop", "s1", "t1", 200)).unwrap();
-        store
-            .apply(&source_event("kimi-code", "Stop", "s2", "k1", 400))
-            .unwrap();
-        assert_eq!(
-            store.source_meta_get("codex", "last_event_at").unwrap(),
-            Some("200".to_string())
-        );
-        assert_eq!(
-            store.source_meta_get("kimi-code", "last_event_at").unwrap(),
-            Some("400".to_string())
-        );
-    }
-
-    #[test]
-    fn antigravity_repeated_pre_invocation_preserves_start_time_and_allows_stop() {
-        let store = store();
-        store
-            .apply(&source_event("antigravity", "UserPromptSubmit", "c1", "p1", 100))
-            .unwrap();
-        store
-            .apply(&source_event("antigravity", "UserPromptSubmit", "c1", "p2", 250))
-            .unwrap();
-
-        let running = store.list_sessions().unwrap();
-        assert_eq!(running.len(), 1);
-        assert_eq!(running[0].last_prompt_at, Some(100));
-        assert_eq!(running[0].state, "running");
-
-        store
-            .apply(&source_event("antigravity", "Stop", "c1", "s1", 500))
-            .unwrap();
-        let done = store.list_sessions().unwrap();
-        assert_eq!(done.len(), 1);
-        assert_eq!(done[0].state, "completed");
-        assert_eq!(done[0].last_prompt_at, Some(100));
-        assert_eq!(done[0].last_result_at, Some(500));
-        assert!(done[0].unread);
-        assert_eq!(
-            store.antigravity_sync_sessions().unwrap(),
-            vec![("c1".to_string(), false, 100, 500)]
-        );
-
-        // Next turn resets last_prompt_at
-        store
-            .apply(&source_event("antigravity", "UserPromptSubmit", "c1", "p3", 800))
-            .unwrap();
-        let next = store.list_sessions().unwrap();
-        assert_eq!(next[0].last_prompt_at, Some(800));
-        assert_eq!(next[0].state, "running");
-
-        // Interrupt ends running turn without leaving stale unread from the prior turn
-        store
-            .apply(&source_event("antigravity", "Interrupt", "c1", "i1", 900))
-            .unwrap();
-        assert!(store.list_sessions().unwrap().is_empty());
-        assert_eq!(store.count_unread().unwrap(), 0);
-        let stored_state: String = store
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT state FROM sessions WHERE source = 'antigravity' AND session_id = 'c1'",
-                [],
-                |row| row.get(0),
-            )
-            .unwrap();
-        assert_eq!(stored_state, "interrupted");
-    }
-
-    #[test]
-    fn dismiss_session_clears_running_and_completed_unread_tasks() {
-        let store = store();
-        store
-            .apply(&source_event("antigravity", "UserPromptSubmit", "r1", "p1", 100))
-            .unwrap();
-        assert_eq!(store.list_sessions().unwrap().len(), 1);
-        assert!(store.dismiss_session("antigravity", "r1").unwrap());
-        assert!(store.list_sessions().unwrap().is_empty());
-        assert!(!store.dismiss_session("antigravity", "r1").unwrap());
-
-        store
-            .apply(&source_event("antigravity", "UserPromptSubmit", "c1", "p1", 200))
-            .unwrap();
-        store
-            .apply(&source_event("antigravity", "Stop", "c1", "s1", 300))
-            .unwrap();
-        assert_eq!(store.count_unread().unwrap(), 1);
-        assert!(store.dismiss_session("antigravity", "c1").unwrap());
-        assert_eq!(store.count_unread().unwrap(), 0);
-        assert!(store.list_sessions().unwrap().is_empty());
-        assert!(!store.apply(&source_event("antigravity", "Stop", "c1", "s1", 400)).unwrap());
-    }
-
-    #[test]
-    fn model_failure_finalizes_for_non_codex_sources() {
-        let store = store();
-        store
-            .apply(&source_event("kimi-code", "TurnStarted", "k1", "t1", 100))
-            .unwrap();
-        store
-            .apply(&source_event("kimi-code", "ModelRequestFailed", "k1", "t2", 200))
-            .unwrap();
-        assert_eq!(store.finalize_model_failures(5_199).unwrap(), 0);
-        assert_eq!(store.finalize_model_failures(5_200).unwrap(), 1);
-        assert!(store.list_sessions().unwrap().is_empty());
-    }
 }

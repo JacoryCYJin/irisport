@@ -6,6 +6,12 @@ pub enum SourceKind {
     Antigravity,
     Qoder,
     Claude,
+    Cursor,
+    Windsurf,
+    GeminiCli,
+    Copilot,
+    OpenCode,
+    Pi,
     CommandCode,
     ChatGptWeb,
     Unknown,
@@ -53,7 +59,26 @@ pub const WORKBUDDY: &str = "workbuddy";
 pub const ANTIGRAVITY: &str = "antigravity";
 pub const QODER: &str = "qoder";
 pub const CLAUDE: &str = "claude";
-pub const ALL: [&str; 6] = [CODEX, KIMI_CODE, WORKBUDDY, ANTIGRAVITY, QODER, CLAUDE];
+pub const CURSOR: &str = "cursor";
+pub const WINDSURF: &str = "windsurf";
+pub const GEMINI_CLI: &str = "gemini-cli";
+pub const COPILOT: &str = "copilot";
+pub const OPENCODE: &str = "opencode";
+pub const PI: &str = "pi";
+pub const ALL: [&str; 12] = [
+    CODEX,
+    KIMI_CODE,
+    WORKBUDDY,
+    ANTIGRAVITY,
+    QODER,
+    CLAUDE,
+    CURSOR,
+    WINDSURF,
+    GEMINI_CLI,
+    COPILOT,
+    OPENCODE,
+    PI,
+];
 
 const CODEX_MARKERS: [&str; 1] = ["/Applications/ChatGPT.app/"];
 const KIMI_MARKERS: [&str; 3] = ["/Applications/Kimi Code.app/", "kimi-code", "/kimi"];
@@ -65,6 +90,12 @@ const ANTIGRAVITY_MARKERS: [&str; 3] = [
 ];
 const QODER_MARKERS: [&str; 3] = ["/Applications/Qoder CN.app/", "/Applications/Qoder.app/", "qodercli"];
 const CLAUDE_MARKERS: [&str; 3] = ["/Applications/Claude.app/", "/claude", "claude-code"];
+const CURSOR_MARKERS: [&str; 2] = ["/Applications/Cursor.app/", "cursor-agent"];
+const WINDSURF_MARKERS: [&str; 2] = ["/Applications/Windsurf.app/", "windsurf"];
+const GEMINI_CLI_MARKERS: [&str; 3] = ["@google/gemini-cli", "/bin/gemini", "gemini-cli"];
+const COPILOT_MARKERS: [&str; 3] = ["github-copilot", "/copilot", "copilot-cli"];
+const OPENCODE_MARKERS: [&str; 2] = ["/opencode", "opencode "];
+const PI_MARKERS: [&str; 2] = ["pi-coding-agent", "/bin/pi"];
 const NO_MARKERS: [&str; 0] = [];
 
 pub fn capabilities(source: &str) -> SourceCapabilities {
@@ -81,7 +112,7 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
             has_real_turn_id: false,
             preserve_start_on_running_prompt: false,
             defer_unread_until_external_observed: true,
-            jump_mode: JumpMode::None,
+            jump_mode: JumpMode::FocusApp,
             read_sync_mode: ReadSyncMode::ObservedUnreadTransition,
             host_process_markers: &KIMI_MARKERS,
         },
@@ -89,7 +120,7 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
             has_real_turn_id: false,
             preserve_start_on_running_prompt: false,
             defer_unread_until_external_observed: true,
-            jump_mode: JumpMode::None,
+            jump_mode: JumpMode::FocusApp,
             read_sync_mode: ReadSyncMode::ObservedUnreadTransition,
             host_process_markers: &WORKBUDDY_MARKERS,
         },
@@ -97,7 +128,7 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
             has_real_turn_id: false,
             preserve_start_on_running_prompt: true,
             defer_unread_until_external_observed: false,
-            jump_mode: JumpMode::None,
+            jump_mode: JumpMode::FocusApp,
             read_sync_mode: ReadSyncMode::ExternalViewTimestamp,
             host_process_markers: &ANTIGRAVITY_MARKERS,
         },
@@ -105,7 +136,7 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
             has_real_turn_id: false,
             preserve_start_on_running_prompt: false,
             defer_unread_until_external_observed: true,
-            jump_mode: JumpMode::None,
+            jump_mode: JumpMode::FocusApp,
             read_sync_mode: ReadSyncMode::ObservedUnreadTransition,
             host_process_markers: &QODER_MARKERS,
         },
@@ -113,9 +144,57 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
             has_real_turn_id: false,
             preserve_start_on_running_prompt: false,
             defer_unread_until_external_observed: false,
-            jump_mode: JumpMode::None,
+            jump_mode: JumpMode::FocusApp,
             read_sync_mode: ReadSyncMode::ManualOnly,
             host_process_markers: &CLAUDE_MARKERS,
+        },
+        SourceKind::Cursor => SourceCapabilities {
+            has_real_turn_id: false,
+            preserve_start_on_running_prompt: false,
+            defer_unread_until_external_observed: false,
+            jump_mode: JumpMode::FocusApp,
+            read_sync_mode: ReadSyncMode::ManualOnly,
+            host_process_markers: &CURSOR_MARKERS,
+        },
+        SourceKind::Windsurf => SourceCapabilities {
+            has_real_turn_id: false,
+            preserve_start_on_running_prompt: false,
+            defer_unread_until_external_observed: false,
+            jump_mode: JumpMode::FocusApp,
+            read_sync_mode: ReadSyncMode::ManualOnly,
+            host_process_markers: &WINDSURF_MARKERS,
+        },
+        SourceKind::GeminiCli => SourceCapabilities {
+            has_real_turn_id: false,
+            preserve_start_on_running_prompt: false,
+            defer_unread_until_external_observed: false,
+            jump_mode: JumpMode::None,
+            read_sync_mode: ReadSyncMode::ManualOnly,
+            host_process_markers: &GEMINI_CLI_MARKERS,
+        },
+        SourceKind::Copilot => SourceCapabilities {
+            has_real_turn_id: false,
+            preserve_start_on_running_prompt: false,
+            defer_unread_until_external_observed: false,
+            jump_mode: JumpMode::None,
+            read_sync_mode: ReadSyncMode::ManualOnly,
+            host_process_markers: &COPILOT_MARKERS,
+        },
+        SourceKind::OpenCode => SourceCapabilities {
+            has_real_turn_id: false,
+            preserve_start_on_running_prompt: false,
+            defer_unread_until_external_observed: false,
+            jump_mode: JumpMode::None,
+            read_sync_mode: ReadSyncMode::ManualOnly,
+            host_process_markers: &OPENCODE_MARKERS,
+        },
+        SourceKind::Pi => SourceCapabilities {
+            has_real_turn_id: false,
+            preserve_start_on_running_prompt: false,
+            defer_unread_until_external_observed: false,
+            jump_mode: JumpMode::None,
+            read_sync_mode: ReadSyncMode::ManualOnly,
+            host_process_markers: &PI_MARKERS,
         },
         SourceKind::CommandCode | SourceKind::ChatGptWeb | SourceKind::Unknown => {
             SourceCapabilities {
@@ -132,12 +211,18 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
 
 pub fn brand_color(source: &str) -> &'static str {
     match kind(source) {
-        SourceKind::Codex => "#16A366",
+        SourceKind::Codex => "#10A37F",
         SourceKind::KimiCode => "#4F7FE8",
         SourceKind::WorkBuddy => "#1EA866",
         SourceKind::Antigravity => "#4B83E8",
         SourceKind::Qoder => "#1DB96A",
         SourceKind::Claude => "#D37A5A",
+        SourceKind::Cursor => "#3D6CE8",
+        SourceKind::Windsurf => "#09B6A2",
+        SourceKind::GeminiCli => "#6750E8",
+        SourceKind::Copilot => "#6E40C9",
+        SourceKind::OpenCode => "#525866",
+        SourceKind::Pi => "#C04A6E",
         _ => "#007AFF",
     }
 }
@@ -150,6 +235,12 @@ pub fn kind(source: &str) -> SourceKind {
         ANTIGRAVITY => SourceKind::Antigravity,
         QODER => SourceKind::Qoder,
         CLAUDE => SourceKind::Claude,
+        CURSOR => SourceKind::Cursor,
+        WINDSURF => SourceKind::Windsurf,
+        GEMINI_CLI => SourceKind::GeminiCli,
+        COPILOT => SourceKind::Copilot,
+        OPENCODE => SourceKind::OpenCode,
+        PI => SourceKind::Pi,
         "command-code" => SourceKind::CommandCode,
         "chatgpt-web" => SourceKind::ChatGptWeb,
         _ => SourceKind::Unknown,
@@ -164,6 +255,12 @@ pub fn canonical(source: &str) -> &str {
         SourceKind::Antigravity => ANTIGRAVITY,
         SourceKind::Qoder => QODER,
         SourceKind::Claude => CLAUDE,
+        SourceKind::Cursor => CURSOR,
+        SourceKind::Windsurf => WINDSURF,
+        SourceKind::GeminiCli => GEMINI_CLI,
+        SourceKind::Copilot => COPILOT,
+        SourceKind::OpenCode => OPENCODE,
+        SourceKind::Pi => PI,
         _ => source,
     }
 }
@@ -176,6 +273,12 @@ pub fn label(source: &str) -> &'static str {
         SourceKind::Antigravity => "Antigravity",
         SourceKind::Qoder => "Qoder",
         SourceKind::Claude => "Claude",
+        SourceKind::Cursor => "Cursor",
+        SourceKind::Windsurf => "Windsurf",
+        SourceKind::GeminiCli => "Gemini CLI",
+        SourceKind::Copilot => "GitHub Copilot",
+        SourceKind::OpenCode => "OpenCode",
+        SourceKind::Pi => "Pi Agent",
         SourceKind::CommandCode => "Command Code",
         SourceKind::ChatGptWeb => "ChatGPT",
         SourceKind::Unknown => "Unknown",
@@ -190,6 +293,12 @@ pub fn description(source: &str) -> &'static str {
         SourceKind::Antigravity => "接收 Antigravity 桌面端的任务状态、工作时间和完成结果；在原应用查看后通过真实查看时间清除提醒。",
         SourceKind::Qoder => "接收 Qoder 的任务状态、工作时间和完成结果；在原应用查看后通过真实未读状态清除提醒。",
         SourceKind::Claude => "通过 Claude hooks 接收进行中状态、完成结果、限额失败和会话结束事件。",
+        SourceKind::Cursor => "通过 Cursor hooks 接收对话开始、完成、报错与取消事件。",
+        SourceKind::Windsurf => "通过 Windsurf Cascade hooks 接收提问开始与回复完成事件。",
+        SourceKind::GeminiCli => "通过 Gemini CLI hooks 接收会话进行中与完成事件。",
+        SourceKind::Copilot => "通过 GitHub Copilot hooks 接收提问开始、停止与会话结束事件。",
+        SourceKind::OpenCode => "通过 OpenCode 本地事件插件接收运行中、空闲完成与错误事件。",
+        SourceKind::Pi => "通过 Pi Agent 本地扩展接收轮次开始与结束事件。",
         SourceKind::CommandCode => "Command Code 完成事件仍处于验证阶段。",
         SourceKind::ChatGptWeb => "ChatGPT 网页来源仍处于评估阶段。",
         SourceKind::Unknown => "未知来源。",
@@ -215,6 +324,12 @@ pub fn accepts_events(source: &str) -> bool {
             | SourceKind::Antigravity
             | SourceKind::Qoder
             | SourceKind::Claude
+            | SourceKind::Cursor
+            | SourceKind::Windsurf
+            | SourceKind::GeminiCli
+            | SourceKind::Copilot
+            | SourceKind::OpenCode
+            | SourceKind::Pi
     )
 }
 
@@ -269,10 +384,11 @@ mod tests {
         assert!(accepts_events("qoder"));
         assert!(!accepts_events("command-code"));
         assert!(supports_open("codex"));
-        assert!(!supports_open("kimi-code"));
-        assert!(!supports_open("workbuddy"));
-        assert!(!supports_open("antigravity"));
-        assert!(!supports_open("qoder"));
+        assert!(supports_open("kimi-code"));
+        assert!(supports_open("workbuddy"));
+        assert!(supports_open("antigravity"));
+        assert!(supports_open("qoder"));
+        assert!(supports_open("claude"));
         assert!(!supports_open("command-code"));
     }
 
@@ -314,20 +430,20 @@ mod tests {
         let kimi = capabilities("kimi-code");
         assert!(!kimi.has_real_turn_id);
         assert!(kimi.defer_unread_until_external_observed);
-        assert_eq!(kimi.jump_mode, JumpMode::None);
+        assert_eq!(kimi.jump_mode, JumpMode::FocusApp);
         assert_eq!(kimi.read_sync_mode, ReadSyncMode::ObservedUnreadTransition);
 
         let wb = capabilities("workbuddy");
         assert!(!wb.has_real_turn_id);
         assert!(wb.defer_unread_until_external_observed);
-        assert_eq!(wb.jump_mode, JumpMode::None);
+        assert_eq!(wb.jump_mode, JumpMode::FocusApp);
         assert_eq!(wb.read_sync_mode, ReadSyncMode::ObservedUnreadTransition);
 
         let ag = capabilities("antigravity");
         assert!(!ag.has_real_turn_id);
         assert!(ag.preserve_start_on_running_prompt);
         assert!(!ag.defer_unread_until_external_observed);
-        assert_eq!(ag.jump_mode, JumpMode::None);
+        assert_eq!(ag.jump_mode, JumpMode::FocusApp);
         assert_eq!(ag.read_sync_mode, ReadSyncMode::ExternalViewTimestamp);
         assert!(ag.host_process_markers.contains(&"/.gemini/bin/agy"));
         assert!(ag
@@ -337,18 +453,36 @@ mod tests {
         let qoder = capabilities("qoder");
         assert!(!qoder.has_real_turn_id);
         assert!(qoder.defer_unread_until_external_observed);
-        assert_eq!(qoder.jump_mode, JumpMode::None);
+        assert_eq!(qoder.jump_mode, JumpMode::FocusApp);
         assert_eq!(qoder.read_sync_mode, ReadSyncMode::ObservedUnreadTransition);
         assert_eq!(brand_color("qoder"), "#1DB96A");
 
         let claude = capabilities("claude");
         assert!(!claude.has_real_turn_id);
         assert!(!claude.defer_unread_until_external_observed);
-        assert_eq!(claude.jump_mode, JumpMode::None);
+        assert_eq!(claude.jump_mode, JumpMode::FocusApp);
         assert_eq!(claude.read_sync_mode, ReadSyncMode::ManualOnly);
         assert_eq!(read_signal("claude"), ReadSignal::Inferred);
         assert!(accepts_events("claude"));
         assert_eq!(label("claude"), "Claude");
         assert_eq!(brand_color("claude"), "#D37A5A");
+
+        for (id, expected_label, expected_open) in [
+            ("cursor", "Cursor", true),
+            ("windsurf", "Windsurf", true),
+            ("gemini-cli", "Gemini CLI", false),
+            ("copilot", "GitHub Copilot", false),
+            ("opencode", "OpenCode", false),
+            ("pi", "Pi Agent", false),
+        ] {
+            let caps = capabilities(id);
+            assert!(!caps.has_real_turn_id);
+            assert_eq!(caps.read_sync_mode, ReadSyncMode::ManualOnly);
+            assert_eq!(read_signal(id), ReadSignal::Inferred);
+            assert!(accepts_events(id));
+            assert_eq!(supports_open(id), expected_open);
+            assert_eq!(label(id), expected_label);
+            assert!(!caps.host_process_markers.is_empty());
+        }
     }
 }
