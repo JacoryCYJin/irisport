@@ -168,7 +168,7 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
             has_real_turn_id: false,
             preserve_start_on_running_prompt: false,
             defer_unread_until_external_observed: false,
-            jump_mode: JumpMode::None,
+            jump_mode: JumpMode::FocusApp,
             read_sync_mode: ReadSyncMode::ManualOnly,
             host_process_markers: &GEMINI_CLI_MARKERS,
         },
@@ -176,7 +176,7 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
             has_real_turn_id: false,
             preserve_start_on_running_prompt: false,
             defer_unread_until_external_observed: false,
-            jump_mode: JumpMode::None,
+            jump_mode: JumpMode::FocusApp,
             read_sync_mode: ReadSyncMode::ManualOnly,
             host_process_markers: &COPILOT_MARKERS,
         },
@@ -184,7 +184,7 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
             has_real_turn_id: false,
             preserve_start_on_running_prompt: false,
             defer_unread_until_external_observed: false,
-            jump_mode: JumpMode::None,
+            jump_mode: JumpMode::FocusApp,
             read_sync_mode: ReadSyncMode::ManualOnly,
             host_process_markers: &OPENCODE_MARKERS,
         },
@@ -192,7 +192,7 @@ pub fn capabilities(source: &str) -> SourceCapabilities {
             has_real_turn_id: false,
             preserve_start_on_running_prompt: false,
             defer_unread_until_external_observed: false,
-            jump_mode: JumpMode::None,
+            jump_mode: JumpMode::FocusApp,
             read_sync_mode: ReadSyncMode::ManualOnly,
             host_process_markers: &PI_MARKERS,
         },
@@ -340,6 +340,18 @@ pub fn supports_open(source: &str) -> bool {
     )
 }
 
+pub fn is_experimental(source: &str) -> bool {
+    matches!(
+        kind(source),
+        SourceKind::Cursor
+            | SourceKind::Windsurf
+            | SourceKind::GeminiCli
+            | SourceKind::Copilot
+            | SourceKind::OpenCode
+            | SourceKind::Pi
+    )
+}
+
 pub fn open_url(source: &str, session_id: &str) -> Option<String> {
     match kind(source) {
         SourceKind::Codex => Some(format!("codex://threads/{}", encode_component(session_id))),
@@ -470,10 +482,10 @@ mod tests {
         for (id, expected_label, expected_open) in [
             ("cursor", "Cursor", true),
             ("windsurf", "Windsurf", true),
-            ("gemini-cli", "Gemini CLI", false),
-            ("copilot", "GitHub Copilot", false),
-            ("opencode", "OpenCode", false),
-            ("pi", "Pi Agent", false),
+            ("gemini-cli", "Gemini CLI", true),
+            ("copilot", "GitHub Copilot", true),
+            ("opencode", "OpenCode", true),
+            ("pi", "Pi Agent", true),
         ] {
             let caps = capabilities(id);
             assert!(!caps.has_real_turn_id);
@@ -482,7 +494,11 @@ mod tests {
             assert!(accepts_events(id));
             assert_eq!(supports_open(id), expected_open);
             assert_eq!(label(id), expected_label);
+            assert!(is_experimental(id));
             assert!(!caps.host_process_markers.is_empty());
+        }
+        for verified_id in ["codex", "kimi-code", "workbuddy", "antigravity", "qoder", "claude"] {
+            assert!(!is_experimental(verified_id));
         }
     }
 }

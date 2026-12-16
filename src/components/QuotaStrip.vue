@@ -1,9 +1,16 @@
 <script setup lang="ts">
-import { computed, ref } from "vue";
-import type { Locale, QuotaHoverMode, QuotaItem, QuotaWindow, SessionView } from "../lib/api";
+import { computed, nextTick, onUnmounted, ref, type ComponentPublicInstance } from "vue";
+import type {
+  Locale,
+  QuotaColumns,
+  QuotaHoverMode,
+  QuotaItem,
+  QuotaWindow,
+  SessionView,
+} from "../lib/api";
 import { t, translateWindowLabel } from "../lib/i18n";
 import { formatCountdown, formatDuration } from "../lib/time";
-import QuotaGlyph from "./QuotaGlyph.vue";
+import QuotaTileBody from "./QuotaTileBody.vue";
 
 const props = withDefaults(
   defineProps<{
@@ -13,6 +20,9 @@ const props = withDefaults(
     compact?: boolean;
     compactPanel?: boolean;
     hoverMode?: QuotaHoverMode;
+    columns?: QuotaColumns;
+    hiddenSources?: string[];
+    sourceOrder?: string[];
     locale?: Locale;
   }>(),
   {
@@ -20,41 +30,35 @@ const props = withDefaults(
     compact: false,
     compactPanel: false,
     hoverMode: "inline",
+    columns: 4,
+    hiddenSources: () => [],
+    sourceOrder: () => [],
     locale: "zh-CN",
   },
 );
 
 const emit = defineEmits<{
   "open-source-session": [session: SessionView];
+  reorder: [sources: string[]];
 }>();
 
-const RING_R = 22.5;
+const RING_VAR_MAP: Record<string, string> = {
+  codex: "var(--ring-codex)",
+  antigravity: "var(--ring-antigravity)",
+  workbuddy: "var(--ring-workbuddy)",
+  qoder: "var(--ring-qoder)",
+  "kimi-code": "var(--ring-kimi-code)",
+  claude: "var(--ring-claude)",
+  cursor: "var(--ring-cursor)",
+  windsurf: "var(--ring-windsurf)",
+  "gemini-cli": "var(--ring-gemini-cli)",
+  copilot: "var(--ring-copilot)",
+  opencode: "var(--ring-opencode)",
+  pi: "var(--ring-pi)",
+};
 
-function polarToCartesian(deg: number, r = RING_R): { x: number; y: number } {
-  const rad = (deg * Math.PI) / 180;
-  return {
-    x: Number((27 + r * Math.cos(rad)).toFixed(3)),
-    y: Number((27 + r * Math.sin(rad)).toFixed(3)),
-  };
-}
-
-function arcPath(
-  startDeg: number,
-  endDeg: number,
-  sweepFlag: 0 | 1,
-  largeArc: 0 | 1,
-  r = RING_R,
-): string {
-  const start = polarToCartesian(startDeg, r);
-  const end = polarToCartesian(endDeg, r);
-  return `M ${start.x} ${start.y} A ${r} ${r} 0 ${largeArc} ${sweepFlag} ${end.x} ${end.y}`;
-}
-
-const TOP_ARC_PATH = arcPath(-48, -132, 0, 0);
-const MAIN_ARC_PATH = arcPath(-30, 210, 1, 1);
-
-function clampPercent(percent: number): number {
-  return Math.max(0, Math.min(100, percent));
+function ringColor(item: QuotaItem): string {
+  return RING_VAR_MAP[item.source] ?? item.brand_color;
 }
 
 const sessionsBySource = computed(() => {
@@ -70,27 +74,63 @@ const sessionsBySource = computed(() => {
   return map;
 });
 
-const displayItems = computed<QuotaItem[]>(() => {
+const cols = computed(() => props.columns ?? 4);
+const stripRef = ref<{ $el?: HTMLElement | null } | HTMLElement | null>(null);
+const liveOrder = ref<string[] | null>(null);
+const draggingSource = ref<string | null>(null);
+const dragSettling = ref(false);
+let ghostEl: HTMLElement | null = null;
+let ghostX = 0;
+let ghostY = 0;
+let ghostScale = 1.09;
+
+const baseItems = computed<QuotaItem[]>(() => {
   const list = [...props.items];
-  if (!props.compactPanel) return list;
-  const present = new Set(list.map((item) => item.source));
-  for (const session of props.sessions) {
-    if (present.has(session.source)) continue;
-    present.add(session.source);
-    list.push({
-      source: session.source,
-      label: session.source_label,
-      brand_color: "#8E8E93",
-      mode: "usage_counter",
-      inner: null,
-      outer: null,
-      usage_label: null,
-      detail: null,
-      extra_groups: [],
-      updated_at: session.updated_at,
-    });
+  if (props.compactPanel) {
+    const present = new Set(list.map((item) => item.source));
+    const hidden = new Set(props.hiddenSources);
+    for (const session of props.sessions) {
+      if (present.has(session.source) || hidden.has(session.source)) continue;
+      present.add(session.source);
+      list.push({
+        source: session.source,
+        label: session.source_label,
+        brand_color: "#8E8E93",
+        mode: "usage_counter",
+        inner: null,
+        outer: null,
+        usage_label: null,
+        detail: null,
+        extra_groups: [],
+        updated_at: session.updated_at,
+      });
+    }
   }
-  return list;
+  const configuredOrder = props.sourceOrder;
+  if (configuredOrder.length === 0) return list;
+  const rank = new Map(configuredOrder.map((source, idx) => [source, idx]));
+  return list.sort(
+    (a, b) =>
+      (rank.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
+      (rank.get(b.source) ?? Number.MAX_SAFE_INTEGER),
+  );
+});
+
+const displayItems = computed<QuotaItem[]>(() => {
+  const list = baseItems.value;
+  if (!liveOrder.value) return list;
+  const rank = new Map(liveOrder.value.map((source, idx) => [source, idx]));
+  return [...list].sort(
+    (a, b) =>
+      (rank.get(a.source) ?? Number.MAX_SAFE_INTEGER) -
+      (rank.get(b.source) ?? Number.MAX_SAFE_INTEGER),
+  );
+});
+
+const draggingItem = computed<QuotaItem | null>(() => {
+  const source = draggingSource.value;
+  if (!source) return null;
+  return displayItems.value.find((item) => item.source === source) ?? null;
 });
 
 type BadgeInfo = {
@@ -131,7 +171,248 @@ function primarySession(source: string): SessionView | null {
   );
 }
 
+interface SlotBox {
+  source: string;
+  left: number;
+  top: number;
+  width: number;
+  height: number;
+  cx: number;
+  cy: number;
+}
+
+let suppressClick = false;
+let settleTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingReorder: { initialOrder: string[]; nextOrder: string[] } | null = null;
+let dragSession: {
+  source: string;
+  startX: number;
+  startY: number;
+  offsetX: number;
+  offsetY: number;
+  active: boolean;
+  initialOrder: string[];
+  slots: SlotBox[];
+  lastReorderAt: number;
+} | null = null;
+
+function applyGhostTransform() {
+  if (ghostEl) {
+    ghostEl.style.transform = `translate3d(${ghostX}px, ${ghostY}px, 0) scale(${ghostScale})`;
+  }
+}
+
+function bindGhostEl(el: Element | ComponentPublicInstance | null) {
+  ghostEl = el instanceof HTMLElement ? el : null;
+  if (ghostEl) {
+    applyGhostTransform();
+  }
+}
+
+function stripElement(): HTMLElement | null {
+  const value = stripRef.value;
+  if (!value) return null;
+  if (value instanceof HTMLElement) return value;
+  return value.$el instanceof HTMLElement ? value.$el : null;
+}
+
+function captureSlots(): SlotBox[] {
+  const el = stripElement();
+  if (!el) return [];
+  const items = Array.from(el.querySelectorAll<HTMLElement>(".quota-item[data-source]"));
+  return items.map((node) => {
+    const rect = node.getBoundingClientRect();
+    return {
+      source: node.dataset.source ?? "",
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+      cx: rect.left + rect.width / 2,
+      cy: rect.top + rect.height / 2,
+    };
+  });
+}
+
+const HIT_RADIUS_SQ = 24 * 24;
+const HYSTERESIS_RATIO = 0.65;
+const REORDER_COOLDOWN_MS = 120;
+
+function pickReorderTargetIndex(
+  slots: SlotBox[],
+  currentIdx: number,
+  cx: number,
+  cy: number,
+): number | null {
+  if (currentIdx < 0 || currentIdx >= slots.length) return null;
+  let bestIdx = currentIdx;
+  let bestDist = Number.POSITIVE_INFINITY;
+  for (let i = 0; i < slots.length; i += 1) {
+    const dx = cx - slots[i].cx;
+    const dy = cy - slots[i].cy;
+    const dist = dx * dx + dy * dy;
+    if (dist < bestDist) {
+      bestDist = dist;
+      bestIdx = i;
+    }
+  }
+  if (bestIdx === currentIdx || bestDist > HIT_RADIUS_SQ) return null;
+  const curDx = cx - slots[currentIdx].cx;
+  const curDy = cy - slots[currentIdx].cy;
+  const curDist = curDx * curDx + curDy * curDy;
+  return bestDist < curDist * HYSTERESIS_RATIO ? bestIdx : null;
+}
+
+function finalizeSettle() {
+  if (settleTimer) {
+    clearTimeout(settleTimer);
+    settleTimer = null;
+  }
+  const pending = pendingReorder;
+  pendingReorder = null;
+  dragSettling.value = false;
+  draggingSource.value = null;
+  liveOrder.value = null;
+  if (pending && pending.nextOrder.join("\0") !== pending.initialOrder.join("\0")) {
+    emit("reorder", pending.nextOrder);
+  }
+}
+
+function onPointerMove(event: PointerEvent) {
+  if (!dragSession) return;
+  if (!dragSession.active) {
+    const dx = event.clientX - dragSession.startX;
+    const dy = event.clientY - dragSession.startY;
+    if (dx * dx + dy * dy < 36) return;
+    const slots = captureSlots();
+    const originSlot = slots.find((s) => s.source === dragSession!.source);
+    if (!originSlot) return;
+    dragSession.active = true;
+    dragSession.slots = slots;
+    dragSession.offsetX = dragSession.startX - originSlot.left;
+    dragSession.offsetY = dragSession.startY - originSlot.top;
+    ghostX = event.clientX - dragSession.offsetX;
+    ghostY = event.clientY - dragSession.offsetY;
+    ghostScale = 1.09;
+    dragSettling.value = false;
+    liveOrder.value = [...dragSession.initialOrder];
+    draggingSource.value = dragSession.source;
+    resetHover();
+    return;
+  }
+
+  if (!liveOrder.value || dragSession.slots.length === 0) return;
+  ghostX = event.clientX - dragSession.offsetX;
+  ghostY = event.clientY - dragSession.offsetY;
+  ghostScale = 1.09;
+  applyGhostTransform();
+
+  const nowTs = performance.now();
+  if (nowTs - dragSession.lastReorderAt < REORDER_COOLDOWN_MS) return;
+
+  const ghostCx = ghostX + dragSession.slots[0].width / 2;
+  const ghostCy = ghostY + dragSession.slots[0].height / 2;
+  const currentIdx = liveOrder.value.indexOf(dragSession.source);
+  const targetIdx = pickReorderTargetIndex(dragSession.slots, currentIdx, ghostCx, ghostCy);
+  if (targetIdx !== null && targetIdx !== currentIdx) {
+    dragSession.lastReorderAt = nowTs;
+    const next = [...liveOrder.value];
+    const [moved] = next.splice(currentIdx, 1);
+    next.splice(targetIdx, 0, moved);
+    liveOrder.value = next;
+  }
+}
+
+function cleanupDragListeners() {
+  window.removeEventListener("pointermove", onPointerMove);
+  window.removeEventListener("pointerup", onPointerUp);
+  window.removeEventListener("pointercancel", onPointerCancel);
+}
+
+function onPointerUp() {
+  cleanupDragListeners();
+  if (!dragSession) return;
+  const session = dragSession;
+  dragSession = null;
+  if (!session.active) return;
+
+  suppressClick = true;
+  setTimeout(() => {
+    suppressClick = false;
+  }, 0);
+
+  const nextOrder = liveOrder.value ? [...liveOrder.value] : [...session.initialOrder];
+  const finalIdx = Math.max(0, nextOrder.indexOf(session.source));
+  const destSlot = session.slots[finalIdx];
+
+  if (!destSlot) {
+    dragSettling.value = false;
+    draggingSource.value = null;
+    liveOrder.value = null;
+    if (nextOrder.join("\0") !== session.initialOrder.join("\0")) {
+      emit("reorder", nextOrder);
+    }
+    return;
+  }
+
+  pendingReorder = {
+    initialOrder: session.initialOrder,
+    nextOrder,
+  };
+  dragSettling.value = true;
+  void nextTick(() => {
+    if (ghostEl) {
+      void ghostEl.offsetWidth;
+      ghostX = destSlot.left;
+      ghostY = destSlot.top;
+      ghostScale = 1;
+      applyGhostTransform();
+    }
+  });
+  settleTimer = setTimeout(finalizeSettle, 185);
+}
+
+function onPointerCancel() {
+  cleanupDragListeners();
+  if (settleTimer) {
+    clearTimeout(settleTimer);
+    settleTimer = null;
+  }
+  dragSession = null;
+  pendingReorder = null;
+  dragSettling.value = false;
+  draggingSource.value = null;
+  liveOrder.value = null;
+}
+
+function onItemPointerDown(event: PointerEvent, source: string) {
+  if (event.button !== 0 || displayItems.value.length <= 1) return;
+  if (settleTimer) {
+    finalizeSettle();
+  }
+  cleanupDragListeners();
+  dragSession = {
+    source,
+    startX: event.clientX,
+    startY: event.clientY,
+    offsetX: 0,
+    offsetY: 0,
+    active: false,
+    initialOrder: displayItems.value.map((item) => item.source),
+    slots: [],
+    lastReorderAt: 0,
+  };
+  window.addEventListener("pointermove", onPointerMove);
+  window.addEventListener("pointerup", onPointerUp);
+  window.addEventListener("pointercancel", onPointerCancel);
+}
+
+onUnmounted(() => {
+  onPointerCancel();
+});
+
 function handleItemClick(source: string) {
+  if (suppressClick) return;
   if (!props.compactPanel) return;
   const target = primarySession(source);
   if (target) emit("open-source-session", target);
@@ -170,15 +451,17 @@ const hoveredSessions = computed(() => {
 const popoverAlignClass = computed(() => {
   const idx = hoveredIndex.value;
   const total = displayItems.value.length;
-  const cols = total > 4 ? 4 : total;
-  if (idx === null || cols <= 1) return "align-center";
-  const col = total > 4 ? idx % 4 : idx;
+  const limit = cols.value;
+  const rowCols = total > limit ? limit : total;
+  if (idx === null || rowCols <= 1) return "align-center";
+  const col = total > limit ? idx % limit : idx;
   if (col === 0) return "align-left";
-  if (col === cols - 1) return "align-right";
+  if (col === rowCols - 1) return "align-right";
   return "align-center";
 });
 
 function setHover(item: QuotaItem | null, index: number | null) {
+  if (draggingSource.value) return;
   hoveredSource.value = item?.source ?? null;
   hoveredIndex.value = index;
 }
@@ -195,6 +478,11 @@ function resetHover() {
   hoveredIndex.value = null;
 }
 
+function resetAll() {
+  resetHover();
+  onPointerCancel();
+}
+
 function onItemFocus(event: FocusEvent, item: QuotaItem, index: number) {
   const el = event.currentTarget as HTMLElement | null;
   if (el?.matches(":focus-visible")) {
@@ -202,12 +490,7 @@ function onItemFocus(event: FocusEvent, item: QuotaItem, index: number) {
   }
 }
 
-defineExpose({ resetHover });
-
-function singleWindowPercent(item: QuotaItem): number {
-  const win = item.outer ?? item.inner;
-  return win ? clampPercent(win.remaining_percent) : 0;
-}
+defineExpose({ resetHover: resetAll });
 
 function windowValue(window: QuotaWindow): string {
   const pct = `${Math.round(window.remaining_percent)}%`;
@@ -215,19 +498,6 @@ function windowValue(window: QuotaWindow): string {
     return `${pct} · ${formatCountdown(window.resets_at, props.now, props.locale)}`;
   }
   return pct;
-}
-
-function weeklyResetCaption(item: QuotaItem): string | null {
-  const target =
-    item.outer?.resets_at && item.outer.resets_at > props.now
-      ? item.outer.resets_at
-      : null;
-  if (!target) return null;
-  return formatCountdown(target, props.now, props.locale);
-}
-
-function isQuotaBacked(item: QuotaItem): boolean {
-  return item.mode !== "usage_counter";
 }
 
 function usageCaption(item: QuotaItem): string {
@@ -250,107 +520,6 @@ function isWorking(source: string): boolean {
   return (sessionsBySource.value.get(source) ?? []).some((s) => s.state === "running");
 }
 
-function tipGeometry(startDeg: number, spanDeg: number, percent: number, maxLen: number) {
-  const clamped = clampPercent(percent);
-  const len = Math.min(maxLen, clamped);
-  const gStart = startDeg + ((clamped - len) / 100) * spanDeg;
-  const gEnd = startDeg + (clamped / 100) * spanDeg;
-  const p1 = polarToCartesian(gStart);
-  const p2 = polarToCartesian(gEnd);
-  return {
-    len,
-    dashArray: `${len} 100`,
-    dashOffset: len - clamped,
-    x1: p1.x,
-    y1: p1.y,
-    x2: p2.x,
-    y2: p2.y,
-  };
-}
-
-function tipSoftTint(item: QuotaItem, percent: number, whiteWeight: number): string {
-  return `color-mix(in srgb, #ffffff ${whiteWeight}%, ${arcStroke(item, percent)})`;
-}
-
-function tipSpecsFor(item: QuotaItem) {
-  const specs: Array<{
-    key: "inner" | "outer" | "single";
-    id: string;
-    percent: number;
-    pace: "fast" | "slow";
-    geom: ReturnType<typeof tipGeometry>;
-  }> = [];
-  if (!isWorking(item.source) || item.mode === "usage_counter") return specs;
-  if (item.inner && item.outer) {
-    const innerPct = clampPercent(item.inner.remaining_percent);
-    if (innerPct > 0) {
-      specs.push({
-        key: "inner",
-        id: `tip-grad-${item.source}-inner`,
-        percent: innerPct,
-        pace: "fast",
-        geom: tipGeometry(-48, -84, innerPct, 22),
-      });
-    }
-    const outerPct = clampPercent(item.outer.remaining_percent);
-    if (outerPct > 0) {
-      specs.push({
-        key: "outer",
-        id: `tip-grad-${item.source}-outer`,
-        percent: outerPct,
-        pace: "slow",
-        geom: tipGeometry(-30, 240, outerPct, 5),
-      });
-    }
-  } else {
-    const singlePct = singleWindowPercent(item);
-    if (singlePct > 0) {
-      specs.push({
-        key: "single",
-        id: `tip-grad-${item.source}-single`,
-        percent: singlePct,
-        pace: "fast",
-        geom: tipGeometry(0, 360, singlePct, 7),
-      });
-    }
-  }
-  return specs;
-}
-
-function findTipSpec(item: QuotaItem, key: "inner" | "outer" | "single") {
-  return tipSpecsFor(item).find((spec) => spec.key === key) ?? null;
-}
-
-const RING_VAR_MAP: Record<string, string> = {
-  codex: "var(--ring-codex)",
-  antigravity: "var(--ring-antigravity)",
-  workbuddy: "var(--ring-workbuddy)",
-  qoder: "var(--ring-qoder)",
-  "kimi-code": "var(--ring-kimi-code)",
-  claude: "var(--ring-claude)",
-  cursor: "var(--ring-cursor)",
-  windsurf: "var(--ring-windsurf)",
-  "gemini-cli": "var(--ring-gemini-cli)",
-  copilot: "var(--ring-copilot)",
-  opencode: "var(--ring-opencode)",
-  pi: "var(--ring-pi)",
-};
-
-const WARN_THRESHOLD = 30;
-
-function ringColor(item: QuotaItem): string {
-  return RING_VAR_MAP[item.source] ?? item.brand_color;
-}
-
-function arcStroke(item: QuotaItem, percent: number): string {
-  const clamped = clampPercent(percent);
-  if (clamped <= WARN_THRESHOLD) {
-    const redRatio = Math.round(((WARN_THRESHOLD - clamped) / WARN_THRESHOLD) * 100);
-    return `color-mix(in srgb, var(--ring-crit) ${redRatio}%, var(--ring-warn))`;
-  }
-  return ringColor(item);
-}
-
 function isInlinePercentVisible(item: QuotaItem): boolean {
   return (
     props.hoverMode === "inline" &&
@@ -358,30 +527,36 @@ function isInlinePercentVisible(item: QuotaItem): boolean {
     hoveredSource.value === item.source
   );
 }
-
-function metricColor(item: QuotaItem, percent: number): string | undefined {
-  if (clampPercent(percent) <= WARN_THRESHOLD) {
-    return arcStroke(item, percent);
-  }
-  return undefined;
-}
 </script>
 
 <template>
   <div class="quota-strip-wrap" :class="{ 'no-list': compact }">
-    <section
+    <TransitionGroup
+      ref="stripRef"
+      name="quota-reorder"
+      tag="section"
       class="quota-strip"
-      :class="{ centered: displayItems.length <= 4, grid: displayItems.length > 4 }"
+      :class="{
+        centered: displayItems.length <= cols,
+        grid: displayItems.length > cols,
+        dragging: Boolean(draggingSource),
+      }"
+      :style="{ '--quota-cols': String(cols) }"
       :aria-label="t(locale, 'quota_aria_label')"
       @mouseleave="resetHover"
     >
       <div
         v-for="(item, index) in displayItems"
         :key="item.source"
+        :data-source="item.source"
         class="quota-item"
-        :class="{ clickable: compactPanel && Boolean(primarySession(item.source)) }"
+        :class="{
+          clickable: compactPanel && Boolean(primarySession(item.source)),
+          'is-placeholder': draggingSource === item.source,
+        }"
         tabindex="0"
         :aria-label="item.label"
+        @pointerdown="onItemPointerDown($event, item.source)"
         @click="handleItemClick(item.source)"
         @keydown.enter="handleItemClick(item.source)"
         @mouseenter="setHover(item, index)"
@@ -389,185 +564,42 @@ function metricColor(item: QuotaItem, percent: number): string | undefined {
         @focus="onItemFocus($event, item, index)"
         @blur="clearHover(item.source)"
       >
-        <div class="quota-ring">
-          <span
-            v-if="item.mode === 'usage_counter'"
-            class="quota-badge-disc"
-            :class="{ working: isWorking(item.source) }"
-            :style="{ '--badge-accent': ringColor(item) }"
-            aria-hidden="true"
-          />
-          <svg v-else class="quota-ring-svg" viewBox="0 0 54 54" aria-hidden="true">
-            <defs v-if="isWorking(item.source)">
-              <linearGradient
-                v-for="spec in tipSpecsFor(item)"
-                :id="spec.id"
-                :key="spec.id"
-                gradientUnits="userSpaceOnUse"
-                :x1="spec.geom.x1"
-                :y1="spec.geom.y1"
-                :x2="spec.geom.x2"
-                :y2="spec.geom.y2"
-              >
-                <stop offset="0%" :stop-color="arcStroke(item, spec.percent)" stop-opacity="0" />
-                <stop offset="60%" :stop-color="tipSoftTint(item, spec.percent, 52)" stop-opacity="0.55" />
-                <stop offset="100%" :stop-color="tipSoftTint(item, spec.percent, 74)" stop-opacity="0.92" />
-              </linearGradient>
-            </defs>
-            <template v-if="item.inner && item.outer">
-              <path
-                class="quota-track"
-                :d="TOP_ARC_PATH"
-                stroke-width="4.6"
-                :stroke="ringColor(item)"
-              />
-              <path
-                v-if="clampPercent(item.inner.remaining_percent) > 0"
-                class="quota-arc quota-arc-short"
-                :d="TOP_ARC_PATH"
-                pathLength="100"
-                stroke-width="4.6"
-                :stroke="arcStroke(item, item.inner.remaining_percent)"
-                stroke-dasharray="100"
-                :stroke-dashoffset="100 - clampPercent(item.inner.remaining_percent)"
-              />
-              <path
-                v-if="findTipSpec(item, 'inner')"
-                class="quota-arc-tip"
-                :class="findTipSpec(item, 'inner')!.pace"
-                :d="TOP_ARC_PATH"
-                pathLength="100"
-                stroke-width="4.6"
-                :stroke="`url(#${findTipSpec(item, 'inner')!.id})`"
-                :stroke-dasharray="findTipSpec(item, 'inner')!.geom.dashArray"
-                :stroke-dashoffset="findTipSpec(item, 'inner')!.geom.dashOffset"
-              />
-              <path
-                class="quota-track"
-                :d="MAIN_ARC_PATH"
-                stroke-width="4.6"
-                :stroke="ringColor(item)"
-              />
-              <path
-                v-if="clampPercent(item.outer.remaining_percent) > 0"
-                class="quota-arc"
-                :d="MAIN_ARC_PATH"
-                pathLength="100"
-                stroke-width="4.6"
-                :stroke="arcStroke(item, item.outer.remaining_percent)"
-                stroke-dasharray="100"
-                :stroke-dashoffset="100 - clampPercent(item.outer.remaining_percent)"
-              />
-              <path
-                v-if="findTipSpec(item, 'outer')"
-                class="quota-arc-tip"
-                :class="findTipSpec(item, 'outer')!.pace"
-                :d="MAIN_ARC_PATH"
-                pathLength="100"
-                stroke-width="4.6"
-                :stroke="`url(#${findTipSpec(item, 'outer')!.id})`"
-                :stroke-dasharray="findTipSpec(item, 'outer')!.geom.dashArray"
-                :stroke-dashoffset="findTipSpec(item, 'outer')!.geom.dashOffset"
-              />
-            </template>
-            <template v-else>
-              <circle
-                class="quota-track"
-                cx="27"
-                cy="27"
-                :r="RING_R"
-                stroke-width="4.6"
-                :stroke="ringColor(item)"
-              />
-              <circle
-                v-if="singleWindowPercent(item) > 0"
-                class="quota-arc"
-                cx="27"
-                cy="27"
-                :r="RING_R"
-                pathLength="100"
-                stroke-width="4.6"
-                :stroke="arcStroke(item, singleWindowPercent(item))"
-                stroke-dasharray="100"
-                :stroke-dashoffset="100 - singleWindowPercent(item)"
-                transform="rotate(-90 27 27)"
-              />
-              <circle
-                v-if="findTipSpec(item, 'single')"
-                class="quota-arc-tip"
-                :class="findTipSpec(item, 'single')!.pace"
-                cx="27"
-                cy="27"
-                :r="RING_R"
-                pathLength="100"
-                stroke-width="4.6"
-                :stroke="`url(#${findTipSpec(item, 'single')!.id})`"
-                :stroke-dasharray="findTipSpec(item, 'single')!.geom.dashArray"
-                :stroke-dashoffset="findTipSpec(item, 'single')!.geom.dashOffset"
-                transform="rotate(-90 27 27)"
-              />
-            </template>
-          </svg>
-          <QuotaGlyph
-            class="quota-center-glyph"
-            :class="{ hidden: isInlinePercentVisible(item) }"
-            :source="item.source"
-          />
-          <span
-            v-if="hoverMode === 'inline' && item.mode !== 'usage_counter'"
-            class="quota-center-metrics"
-            :class="{
-              visible: isInlinePercentVisible(item),
-              dual: Boolean(item.inner && item.outer),
-            }"
-            aria-hidden="true"
-          >
-            <template v-if="item.inner && item.outer">
-              <span
-                class="quota-metric-sub"
-                :style="{ color: metricColor(item, item.inner.remaining_percent) }"
-              >
-                {{ Math.round(clampPercent(item.inner.remaining_percent)) }}
-              </span>
-              <span
-                class="quota-metric-main"
-                :style="{ color: metricColor(item, item.outer.remaining_percent) }"
-              >
-                {{ Math.round(clampPercent(item.outer.remaining_percent)) }}
-              </span>
-            </template>
-            <span
-              v-else
-              class="quota-metric-main"
-              :style="{ color: metricColor(item, singleWindowPercent(item)) }"
-            >
-              {{ Math.round(singleWindowPercent(item)) }}
-            </span>
-          </span>
-          <span
-            v-if="badgeFor(item.source)?.count"
-            class="quota-badge"
-            :class="badgeFor(item.source)?.tone"
-          >
-            {{ badgeFor(item.source)!.count > 9 ? "9+" : badgeFor(item.source)!.count }}
-          </span>
-          <span
-            v-else-if="badgeFor(item.source)?.tone === 'running'"
-            class="quota-badge-dot"
-          />
-        </div>
-        <span
-          v-if="isQuotaBacked(item)"
-          class="quota-reset"
-          :class="{ muted: !weeklyResetCaption(item) }"
-        >
-          {{ weeklyResetCaption(item) ?? t(locale, "quota_full") }}
-        </span>
-        <span v-else class="quota-reset muted">
-          {{ item.label }}
-        </span>
+        <div
+          v-if="draggingSource === item.source"
+          class="quota-slot-placeholder"
+          aria-hidden="true"
+        />
+        <QuotaTileBody
+          v-else
+          :item="item"
+          :now="now"
+          :locale="locale"
+          :working="isWorking(item.source)"
+          :inline-percent-visible="isInlinePercentVisible(item)"
+          :show-inline-metrics="hoverMode === 'inline'"
+          :badge="badgeFor(item.source)"
+        />
       </div>
-    </section>
+    </TransitionGroup>
+
+    <div
+      v-if="draggingSource && draggingItem"
+      :ref="bindGhostEl"
+      class="quota-drag-ghost"
+      :class="{ settling: dragSettling }"
+      aria-hidden="true"
+    >
+      <QuotaTileBody
+        :item="draggingItem"
+        :now="now"
+        :locale="locale"
+        :working="isWorking(draggingItem.source)"
+        :inline-percent-visible="false"
+        :show-inline-metrics="false"
+        :badge="badgeFor(draggingItem.source)"
+        grad-suffix="-ghost"
+      />
+    </div>
 
     <Transition name="quota-pop">
       <div

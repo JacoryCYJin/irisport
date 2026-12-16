@@ -428,19 +428,45 @@ fn days_from_civil(y: i64, m: u32, d: u32) -> i64 {
 }
 
 fn active_sources(store: &Store) -> Vec<String> {
-    if let Ok(Some(list)) = store.enabled_sources() {
-        return list
-            .into_iter()
+    active_sources_with(store, is_source_configured)
+}
+
+fn active_sources_with<F>(store: &Store, is_configured: F) -> Vec<String>
+where
+    F: Fn(&str) -> bool,
+{
+    let hidden = store.hidden_panel_sources().unwrap_or_default();
+    let base: Vec<String> = if let Ok(Some(list)) = store.enabled_sources() {
+        list.into_iter()
             .map(|source| sources::canonical(&source).to_string())
-            .filter(|source| is_source_configured(source))
-            .collect();
+            .filter(|source| !hidden.contains(source) && is_configured(source))
+            .collect()
+    } else {
+        sources::ALL
+            .iter()
+            .copied()
+            .filter(|source| !hidden.iter().any(|h| h == source) && is_configured(source))
+            .map(ToString::to_string)
+            .collect()
+    };
+
+    let order = store.quota_source_order().unwrap_or_default();
+    if order.is_empty() {
+        return base;
     }
-    sources::ALL
-        .iter()
-        .copied()
-        .filter(|source| is_source_configured(source))
-        .map(ToString::to_string)
-        .collect()
+
+    let mut sorted = Vec::with_capacity(base.len());
+    for source in order {
+        if base.contains(&source) && !sorted.contains(&source) {
+            sorted.push(source);
+        }
+    }
+    for source in base {
+        if !sorted.contains(&source) {
+            sorted.push(source);
+        }
+    }
+    sorted
 }
 
 fn is_source_configured(source: &str) -> bool {
@@ -909,5 +935,62 @@ mod tests {
             item.extra_groups[0].windows[1].resets_at,
             parse_rfc3339_utc_ms("2026-12-15T05:57:07Z")
         );
+    }
+
+    #[test]
+    fn active_sources_excludes_hidden_panel_sources() {
+        let db_path = std::env::temp_dir().join(format!(
+            "irisport-quota-hidden-{}.db",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&db_path);
+        let store = Store::open(db_path.clone()).unwrap();
+        store
+            .set_enabled_sources(&[
+                "codex".to_string(),
+                "cursor".to_string(),
+                "opencode".to_string(),
+            ])
+            .unwrap();
+        store
+            .set_hidden_panel_sources(&["cursor".to_string()])
+            .unwrap();
+        let active = active_sources_with(&store, |_| true);
+        assert_eq!(active, vec!["codex".to_string(), "opencode".to_string()]);
+        drop(store);
+        let _ = fs::remove_file(&db_path);
+    }
+
+    #[test]
+    fn active_sources_applies_custom_quota_order_and_appends_new_sources() {
+        let db_path = std::env::temp_dir().join(format!(
+            "irisport-quota-order-{}.db",
+            std::process::id()
+        ));
+        let _ = fs::remove_file(&db_path);
+        let store = Store::open(db_path.clone()).unwrap();
+        store
+            .set_enabled_sources(&[
+                "codex".to_string(),
+                "cursor".to_string(),
+                "opencode".to_string(),
+                "qoder".to_string(),
+            ])
+            .unwrap();
+        store
+            .set_quota_source_order(&["opencode".to_string(), "codex".to_string()])
+            .unwrap();
+        let active = active_sources_with(&store, |_| true);
+        assert_eq!(
+            active,
+            vec![
+                "opencode".to_string(),
+                "codex".to_string(),
+                "cursor".to_string(),
+                "qoder".to_string()
+            ]
+        );
+        drop(store);
+        let _ = fs::remove_file(&db_path);
     }
 }

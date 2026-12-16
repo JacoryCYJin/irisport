@@ -69,6 +69,7 @@ fn main() {
             commands::uninstall_source,
             commands::enable_source,
             commands::disable_source,
+            commands::set_source_panel_visible,
             commands::list_quotas,
             commands::app_status,
             commands::preferences,
@@ -76,6 +77,8 @@ fn main() {
             commands::set_theme,
             commands::set_locale,
             commands::set_quota_hover_mode,
+            commands::set_quota_columns,
+            commands::set_quota_source_order,
             commands::hide_panel,
             commands::show_panel,
             commands::set_panel_height,
@@ -109,6 +112,10 @@ fn setup(app: &mut tauri::App) -> Result<(), String> {
 
     if let Some(window) = app.get_webview_window("panel") {
         let _ = window.set_theme(commands::parse_theme(&commands::saved_theme(&store)));
+        let _ = window.set_size(tauri::LogicalSize::new(
+            commands::panel_width_for_columns(commands::saved_quota_columns(&store)),
+            520.0,
+        ));
         #[cfg(target_os = "macos")]
         {
             use window_vibrancy::{apply_vibrancy, NSVisualEffectMaterial};

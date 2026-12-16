@@ -214,18 +214,6 @@
   color: var(--primary);
 }
 
-.message {
-  margin: 0;
-  padding: 0 14px 9px;
-  font-size: 12px;
-  line-height: 1.45;
-  color: var(--secondary);
-}
-
-.message.error {
-  color: var(--red);
-}
-
 .quota-strip-wrap {
   position: relative;
   flex: 0 0 auto;
@@ -257,18 +245,12 @@
 
 .quota-strip.grid {
   display: grid;
-  grid-template-columns: repeat(4, 58px);
+  grid-template-columns: repeat(var(--quota-cols, 4), 58px);
   justify-content: center;
   column-gap: 5px;
   row-gap: 10px;
-  max-height: 168px;
-  overflow-y: auto;
   overflow-x: hidden;
-  scrollbar-width: none;
-}
-
-.quota-strip.grid::-webkit-scrollbar {
-  display: none;
+  overflow-y: visible;
 }
 
 .quota-popover {
@@ -376,20 +358,85 @@
   white-space: nowrap;
 }
 
+.quota-strip.dragging {
+  cursor: grabbing;
+  user-select: none;
+}
+
 .quota-item {
   flex: 0 0 58px;
   width: 58px;
+  min-height: 73px;
   scroll-snap-align: start;
   display: flex;
   flex-direction: column;
   align-items: center;
   gap: 4px;
   outline: none;
+  touch-action: none;
   transition: opacity 240ms ease;
 }
 
-.quota-strip:hover .quota-item:not(:hover) {
+.quota-strip:not(.dragging):hover .quota-item:not(:hover) {
   opacity: 0.68;
+}
+
+.quota-strip.dragging .quota-item:not(.is-placeholder) {
+  opacity: 0.78;
+}
+
+.quota-item.is-placeholder,
+.quota-item.is-placeholder.quota-reorder-move {
+  pointer-events: none;
+  transition: none !important;
+}
+
+.quota-slot-placeholder {
+  width: 48px;
+  height: 48px;
+  margin-top: 3px;
+  border-radius: 50%;
+  border: 1.5px dashed var(--separator);
+  background: color-mix(in srgb, var(--hover) 72%, transparent);
+  transition: transform 180ms cubic-bezier(0.22, 1, 0.36, 1), opacity 160ms ease;
+}
+
+.quota-drag-ghost {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 58px;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  pointer-events: none;
+  z-index: 40;
+  will-change: transform;
+  transform-origin: center center;
+  filter: drop-shadow(0 10px 20px rgba(0, 0, 0, 0.22));
+}
+
+.quota-drag-ghost .quota-ring {
+  transition: none;
+}
+
+.quota-drag-ghost.settling {
+  transition:
+    transform 180ms cubic-bezier(0.22, 1, 0.36, 1),
+    filter 180ms ease;
+  filter: none;
+}
+
+.quota-reorder-move {
+  transition: transform 220ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .quota-reorder-move,
+  .quota-drag-ghost.settling {
+    transition: none;
+  }
 }
 
 .quota-item.clickable {

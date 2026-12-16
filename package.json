@@ -8,7 +8,7 @@
     "build": "vite build",
     "tauri": "tauri",
     "tauri:dev": "bash scripts/prepare-hook.sh && PATH=\"$HOME/.cargo/bin:$PATH\" tauri dev",
-    "tauri:build": "bash scripts/prepare-hook.sh && PATH=\"$HOME/.cargo/bin:$PATH\" tauri build --bundles app",
+    "tauri:build": "bash scripts/prepare-hook.sh && PATH=\"$HOME/.cargo/bin:$PATH\" tauri build --bundles app,dmg",
     "icon": "node scripts/make-icon.mjs && tauri icon src-tauri/icons/icon.png"
   },
   "dependencies": {

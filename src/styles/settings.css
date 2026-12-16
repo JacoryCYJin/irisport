@@ -67,6 +67,9 @@
   position: relative;
   display: flex;
   justify-content: flex-end;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
 .add-source-wrap {
@@ -220,6 +223,23 @@
   transform: translateX(15px);
 }
 
+.switch.switch-sm {
+  width: 32px;
+  height: 19px;
+  border-radius: 10px;
+}
+
+.switch.switch-sm .switch-thumb {
+  top: 2px;
+  left: 2px;
+  width: 15px;
+  height: 15px;
+}
+
+.switch.switch-sm.on .switch-thumb {
+  transform: translateX(13px);
+}
+
 .compact-list {
   box-shadow: none;
 }
@@ -264,15 +284,30 @@
   position: relative;
   width: 100%;
   min-height: 60px;
-  padding: 10px 9px;
+  padding: 0 9px 0 0;
   display: flex;
   align-items: center;
-  gap: 11px;
+  gap: 8px;
   border: 0;
   border-radius: 8px;
   background: transparent;
   text-align: left;
+  cursor: pointer;
   transition: background-color 160ms cubic-bezier(0.23, 1, 0.32, 1);
+}
+
+.source-row-main {
+  flex: 1;
+  min-width: 0;
+  padding: 10px 4px 10px 9px;
+  border: 0;
+  background: transparent;
+  display: flex;
+  align-items: center;
+  gap: 11px;
+  text-align: left;
+  color: inherit;
+  cursor: pointer;
 }
 
 .source-row:not(:last-child)::after {
@@ -310,6 +345,21 @@
 .item-title {
   font-size: 13px;
   font-weight: 500;
+}
+
+.beta-badge {
+  display: inline-block;
+  margin-left: 6px;
+  padding: 1px 5px;
+  border-radius: 4px;
+  border: 0.5px solid var(--separator);
+  background: var(--hover);
+  color: var(--secondary);
+  font-size: 10px;
+  font-weight: 600;
+  line-height: 13px;
+  letter-spacing: 0.02em;
+  vertical-align: middle;
 }
 
 .item-sub {
@@ -506,27 +556,157 @@
   pointer-events: none;
 }
 
-.settings-message {
-  margin: 0 0 14px;
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: var(--hover);
-  color: var(--secondary);
-  font-size: 11.5px;
-  line-height: 16px;
-}
-
-.settings-message.error {
-  background: rgba(255, 69, 58, 0.1);
-  color: var(--red);
-}
-
 .settings-footer {
   padding: 12px 26px 16px;
   display: flex;
   justify-content: space-between;
   color: var(--tertiary);
   font-size: 10.5px;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 30;
+  padding: 20px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  background: rgba(0, 0, 0, 0.32);
+  backdrop-filter: blur(4px);
+}
+
+.modal-dialog {
+  width: 100%;
+  max-width: 400px;
+  max-height: calc(100vh - 48px);
+  display: flex;
+  flex-direction: column;
+  border-radius: 12px;
+  border: 0.5px solid var(--panel-border);
+  background: var(--window-bg);
+  box-shadow: 0 18px 42px rgba(0, 0, 0, 0.28);
+  overflow: hidden;
+}
+
+.modal-head {
+  padding: 14px 16px 10px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  border-bottom: 0.5px solid var(--separator);
+}
+
+.modal-title {
+  margin: 0;
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--primary);
+}
+
+.modal-close {
+  width: 24px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  background: transparent;
+  color: var(--secondary);
+  cursor: pointer;
+}
+
+.modal-close:hover {
+  background: var(--hover);
+  color: var(--primary);
+}
+
+.modal-close svg {
+  width: 12px;
+  height: 12px;
+}
+
+.modal-subbar {
+  padding: 10px 16px 6px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.modal-desc {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 16px;
+  color: var(--secondary);
+}
+
+.modal-link-btn {
+  flex: 0 0 auto;
+  padding: 2px 6px;
+  border: 0;
+  border-radius: 5px;
+  background: transparent;
+  color: var(--blue);
+  font-size: 11.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.modal-link-btn:hover {
+  background: var(--hover);
+}
+
+.batch-list {
+  padding: 6px 12px 12px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.batch-item {
+  padding: 8px 10px;
+  border-radius: 8px;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  cursor: pointer;
+  transition: background-color 120ms ease;
+}
+
+.batch-item:hover {
+  background: var(--hover);
+}
+
+.batch-item input[type="checkbox"] {
+  width: 15px;
+  height: 15px;
+  margin: 0;
+  accent-color: var(--blue);
+  cursor: pointer;
+}
+
+.batch-item .source-icon {
+  width: 24px;
+  height: 24px;
+  border-radius: 6px;
+}
+
+.modal-footer {
+  padding: 10px 16px 14px;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  border-top: 0.5px solid var(--separator);
+}
+
+.button:disabled {
+  opacity: 0.48;
+  cursor: default;
 }
 
 @media (max-width: 620px) {
