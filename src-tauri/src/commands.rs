@@ -17,6 +17,7 @@ use crate::tray;
 use crate::windsurf;
 use crate::workbuddy;
 use serde::Serialize;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -42,6 +43,8 @@ pub struct SourceStatusView {
     supports_completion: bool,
     supports_open: bool,
     supports_auto_read: bool,
+    experimental: bool,
+    visible_in_panel: bool,
     last_event_at: Option<i64>,
     rejected_count: usize,
     config_path: String,
@@ -66,6 +69,9 @@ pub struct PreferencesView {
     theme: String,
     locale: String,
     quota_hover_mode: String,
+    quota_columns: u8,
+    hidden_panel_sources: Vec<String>,
+    quota_source_order: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -133,6 +139,19 @@ pub fn open_session(
         SourceKind::Claude => run_open(Command::new("/usr/bin/open").args(["-a", "Claude"])),
         SourceKind::Cursor => run_open(Command::new("/usr/bin/open").args(["-a", "Cursor"])),
         SourceKind::Windsurf => run_open(Command::new("/usr/bin/open").args(["-a", "Windsurf"])),
+        kind @ (SourceKind::GeminiCli
+        | SourceKind::Copilot
+        | SourceKind::OpenCode
+        | SourceKind::Pi) => match resolve_cli_host_app(kind) {
+            Some(app_path) => run_open(Command::new("/usr/bin/open").args(["-a", &app_path])),
+            None => OpenResultView {
+                ok: false,
+                message: Some(format!(
+                    "未找到运行中的 {} 终端窗口",
+                    sources::label(&identity.source)
+                )),
+            },
+        },
         _ => OpenResultView {
             ok: false,
             message: Some("该来源暂不支持打开结果".to_string()),
@@ -140,10 +159,128 @@ pub fn open_session(
     };
 
     if result.ok {
+        if sources::capabilities(&identity.source).read_sync_mode
+            == sources::ReadSyncMode::ManualOnly
+            && identity.state != "running"
+            && store
+                .dismiss_session(&identity.source, &identity.session_id)
+                .unwrap_or(false)
+        {
+            tray::refresh(&app);
+            let _ = app.emit("sessions-updated", ());
+        }
         panel::hide(&app);
     }
 
     Ok(result)
+}
+
+fn is_cli_process_command(command: &str, kind: SourceKind) -> bool {
+    let cmd = command.trim();
+    match kind {
+        SourceKind::OpenCode => {
+            !cmd.contains("serve --service")
+                && (cmd == "opencode"
+                    || cmd.starts_with("opencode ")
+                    || cmd.contains("/opencode ")
+                    || cmd.ends_with("/opencode")
+                    || cmd.contains("/opencode.exe"))
+        }
+        SourceKind::GeminiCli => {
+            cmd.contains("@google/gemini-cli")
+                || cmd.contains("/bin/gemini")
+                || cmd.contains("gemini-cli")
+                || cmd == "gemini"
+                || cmd.starts_with("gemini ")
+        }
+        SourceKind::Copilot => {
+            cmd.contains("github-copilot")
+                || cmd.contains("copilot-cli")
+                || cmd.contains("/bin/copilot")
+                || cmd == "copilot"
+                || cmd.starts_with("copilot ")
+        }
+        SourceKind::Pi => {
+            cmd.contains("pi-coding-agent")
+                || cmd.contains("/bin/pi")
+                || cmd == "pi"
+                || cmd.starts_with("pi ")
+        }
+        _ => false,
+    }
+}
+
+fn extract_app_bundle_path(command: &str) -> Option<String> {
+    let trimmed = command.trim();
+    if let Some(idx) = trimmed.find(".app/") {
+        return Some(trimmed[..idx + 4].to_string());
+    }
+    if trimmed.ends_with(".app") {
+        return Some(trimmed.to_string());
+    }
+    None
+}
+
+fn resolve_cli_host_app_from_ps(ps_output: &str, kind: SourceKind) -> Option<String> {
+    let mut tree: HashMap<u32, (u32, String)> = HashMap::new();
+    let mut candidates = Vec::new();
+    for line in ps_output.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Some((pid_str, after_pid)) = trimmed.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        let after_pid = after_pid.trim_start();
+        let Some((ppid_str, cmd)) = after_pid.split_once(char::is_whitespace) else {
+            continue;
+        };
+        let Ok(ppid) = ppid_str.parse::<u32>() else {
+            continue;
+        };
+        let cmd = cmd.trim_start();
+        if is_cli_process_command(cmd, kind) {
+            candidates.push(pid);
+        }
+        tree.insert(pid, (ppid, cmd.to_string()));
+    }
+
+    for start_pid in candidates {
+        let mut seen = HashSet::new();
+        let mut cursor = start_pid;
+        for _ in 0..20 {
+            if !seen.insert(cursor) {
+                break;
+            }
+            let Some((ppid, cmd)) = tree.get(&cursor) else {
+                break;
+            };
+            if let Some(app_path) = extract_app_bundle_path(cmd) {
+                return Some(app_path);
+            }
+            if *ppid <= 1 || *ppid == cursor {
+                break;
+            }
+            cursor = *ppid;
+        }
+    }
+    None
+}
+
+fn resolve_cli_host_app(kind: SourceKind) -> Option<String> {
+    let output = Command::new("/bin/ps")
+        .args(["-ww", "-axo", "pid=,ppid=,command="])
+        .output()
+        .ok()?;
+    if !output.status.success() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&output.stdout);
+    resolve_cli_host_app_from_ps(&text, kind)
 }
 
 fn resolve_antigravity_host_app() -> &'static str {
@@ -361,7 +498,36 @@ pub fn disable_source(
     };
     list.retain(|item| sources::canonical(item) != source);
     store.set_enabled_sources(&list)?;
+    let mut hidden = store.hidden_panel_sources()?;
+    if hidden.iter().any(|item| item == source) {
+        hidden.retain(|item| item != source);
+        store.set_hidden_panel_sources(&hidden)?;
+    }
     let _ = app.emit("source-status-updated", ());
+    let _ = app.emit("preferences-updated", ());
+    app_status(store)
+}
+
+#[tauri::command]
+pub fn set_source_panel_visible(
+    app: AppHandle,
+    store: State<Store>,
+    source: String,
+    visible: bool,
+) -> Result<AppStatusView, String> {
+    let canonical = sources::canonical(&source).to_string();
+    if !sources::ALL.contains(&canonical.as_str()) {
+        return Err("未知来源".to_string());
+    }
+    let mut hidden = store.hidden_panel_sources()?;
+    if visible {
+        hidden.retain(|item| item != &canonical);
+    } else if !hidden.iter().any(|item| item == &canonical) {
+        hidden.push(canonical);
+    }
+    store.set_hidden_panel_sources(&hidden)?;
+    let _ = app.emit("source-status-updated", ());
+    let _ = app.emit("preferences-updated", ());
     app_status(store)
 }
 
@@ -430,6 +596,27 @@ pub fn saved_quota_hover_mode(store: &Store) -> String {
     }
 }
 
+pub fn saved_quota_columns(store: &Store) -> u8 {
+    match store
+        .meta_get("quota_columns")
+        .ok()
+        .flatten()
+        .and_then(|value| value.parse::<u8>().ok())
+    {
+        Some(3) => 3,
+        Some(5) => 5,
+        _ => 4,
+    }
+}
+
+pub fn panel_width_for_columns(columns: u8) -> f64 {
+    match columns {
+        3 => 204.0,
+        5 => 332.0,
+        _ => 268.0,
+    }
+}
+
 #[tauri::command]
 pub fn preferences(store: State<Store>) -> PreferencesView {
     PreferencesView {
@@ -443,7 +630,48 @@ pub fn preferences(store: State<Store>) -> PreferencesView {
         theme: saved_theme(&store),
         locale: saved_locale(&store),
         quota_hover_mode: saved_quota_hover_mode(&store),
+        quota_columns: saved_quota_columns(&store),
+        hidden_panel_sources: store.hidden_panel_sources().unwrap_or_default(),
+        quota_source_order: store.quota_source_order().unwrap_or_default(),
     }
+}
+
+#[tauri::command]
+pub fn set_quota_source_order(
+    app: AppHandle,
+    store: State<Store>,
+    sources: Vec<String>,
+) -> Result<(), String> {
+    store.set_quota_source_order(&sources)?;
+    let _ = app.emit("source-status-updated", ());
+    let _ = app.emit("preferences-updated", ());
+    Ok(())
+}
+
+#[tauri::command]
+pub fn set_quota_columns(
+    app: AppHandle,
+    store: State<Store>,
+    columns: u8,
+) -> Result<(), String> {
+    if !matches!(columns, 3 | 4 | 5) {
+        return Err("无效的列数".to_string());
+    }
+    store.meta_set("quota_columns", &columns.to_string())?;
+    if let Some(window) = app.get_webview_window("panel") {
+        let scale = window.scale_factor().unwrap_or(1.0);
+        let height = window
+            .inner_size()
+            .map(|size| size.height as f64 / scale)
+            .unwrap_or(520.0)
+            .clamp(96.0, 680.0);
+        let _ = window.set_size(tauri::LogicalSize::new(
+            panel_width_for_columns(columns),
+            height,
+        ));
+    }
+    let _ = app.emit("preferences-updated", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -649,13 +877,21 @@ pub fn show_panel(app: AppHandle) {
 }
 
 #[tauri::command]
-pub fn set_panel_height(app: AppHandle, height: f64) -> Result<(), String> {
+pub fn set_panel_height(
+    app: AppHandle,
+    store: State<Store>,
+    height: f64,
+    width: Option<f64>,
+) -> Result<(), String> {
     let Some(window) = app.get_webview_window("panel") else {
         return Ok(());
     };
-    let height = height.clamp(96.0, 520.0);
+    let width = width
+        .unwrap_or_else(|| panel_width_for_columns(saved_quota_columns(&store)))
+        .clamp(140.0, 360.0);
+    let height = height.clamp(96.0, 680.0);
     window
-        .set_size(tauri::LogicalSize::new(268.0, height))
+        .set_size(tauri::LogicalSize::new(width, height))
         .map_err(|error| error.to_string())
 }
 
@@ -698,6 +934,20 @@ pub fn open_source(source: String) -> Result<(), String> {
         SourceKind::Windsurf => Command::new("/usr/bin/open")
             .args(["-a", "Windsurf"])
             .status(),
+        kind @ (SourceKind::GeminiCli
+        | SourceKind::Copilot
+        | SourceKind::OpenCode
+        | SourceKind::Pi) => {
+            let Some(app_path) = resolve_cli_host_app(kind) else {
+                return Err(format!(
+                    "未找到运行中的 {} 终端窗口",
+                    sources::label(&source)
+                ));
+            };
+            Command::new("/usr/bin/open")
+                .args(["-a", &app_path])
+                .status()
+        }
         _ => return Err("该来源没有可打开的应用".to_string()),
     };
     result
@@ -880,6 +1130,7 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
     let runtime_ready = hook_runtime_ready();
     let checked_at = now_ms();
     let explicit_enabled = store.enabled_sources()?;
+    let hidden_panel = store.hidden_panel_sources()?;
     for source in sources::ALL {
         let kind = sources::kind(source);
         let mut issue = None;
@@ -1012,6 +1263,8 @@ fn build_status(store: &Store) -> Result<AppStatusView, String> {
             supports_completion: sources::accepts_events(source),
             supports_open: sources::supports_open(source),
             supports_auto_read: sources::read_signal(source) == ReadSignal::Trusted,
+            experimental: sources::is_experimental(source),
+            visible_in_panel: !hidden_panel.iter().any(|item| item == source),
             last_event_at,
             rejected_count,
             config_path: config_path.display().to_string(),
@@ -1129,5 +1382,31 @@ mod tests {
         assert!(executable_file(&path));
         let _ = fs::remove_file(&path);
         assert!(!executable_file(&path));
+    }
+
+    #[test]
+    fn quota_columns_maps_to_expected_panel_widths() {
+        assert_eq!(panel_width_for_columns(3), 204.0);
+        assert_eq!(panel_width_for_columns(4), 268.0);
+        assert_eq!(panel_width_for_columns(5), 332.0);
+        assert_eq!(panel_width_for_columns(9), 268.0);
+    }
+
+    #[test]
+    fn resolve_cli_host_app_walks_ancestors_and_ignores_background_serve() {
+        let ps = "\
+80204     1 /Users/test/.npm-global/lib/node_modules/@opencode/cli/bin/opencode.exe serve --service
+ 2170 26116 opencode
+26116 77081 /bin/zsh -il
+77081 76917 /Applications/Visual Studio Code.app/Contents/Frameworks/Code Helper (Plugin).app/Contents/MacOS/Code Helper
+76917     1 /Applications/Visual Studio Code.app/Contents/MacOS/Code
+";
+        assert_eq!(
+            resolve_cli_host_app_from_ps(ps, SourceKind::OpenCode).as_deref(),
+            Some("/Applications/Visual Studio Code.app")
+        );
+
+        let daemon_only = "80204     1 /Users/test/opencode.exe serve --service\n";
+        assert_eq!(resolve_cli_host_app_from_ps(daemon_only, SourceKind::OpenCode), None);
     }
 }

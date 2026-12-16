@@ -10,6 +10,7 @@ import {
 import AppIcon from "./components/AppIcon.vue";
 import QuotaStrip from "./components/QuotaStrip.vue";
 import SessionRow from "./components/SessionRow.vue";
+import ToastHost from "./components/ToastHost.vue";
 import {
   api,
   applyDocumentTheme,
@@ -19,20 +20,23 @@ import {
   type SessionView,
 } from "./lib/api";
 import { t, translateWindowLabel } from "./lib/i18n";
+import { pushToast } from "./lib/toast";
 
 const sessions = ref<SessionView[]>([]);
 const quotas = ref<QuotaItem[]>([]);
 const preferences = ref<Preferences | null>(null);
 const busy = ref(false);
-const message = ref("");
-const messageTone = ref<"info" | "error">("info");
 const panelRef = ref<HTMLElement | null>(null);
 const quotaStripRef = ref<{ resetHover: () => void } | null>(null);
 const now = ref(Date.now());
 const locale = computed<Locale>(() => preferences.value?.locale ?? "zh-CN");
 const isCompactPanel = computed(() => Boolean(preferences.value?.compact_panel));
+const hiddenSources = computed(() => preferences.value?.hidden_panel_sources ?? []);
+const visibleCompactSessions = computed(() =>
+  sessions.value.filter((session) => !hiddenSources.value.includes(session.source)),
+);
 const showQuotaStrip = computed(
-  () => quotas.value.length > 0 || (isCompactPanel.value && sessions.value.length > 0),
+  () => quotas.value.length > 0 || (isCompactPanel.value && visibleCompactSessions.value.length > 0),
 );
 const showSessionList = computed(() =>
   isCompactPanel.value
@@ -66,7 +70,7 @@ async function refreshSessions() {
   try {
     sessions.value = await api.listSessions();
   } catch (error) {
-    setMessage(t(locale.value, "err_read_sessions", { err: String(error) }), "error");
+    pushToast(t(locale.value, "err_read_sessions", { err: String(error) }), "error");
   }
 }
 
@@ -130,13 +134,26 @@ async function refreshPreferences() {
     preferences.value = await api.preferences();
     applyDocumentTheme(preferences.value.theme);
   } catch (error) {
-    setMessage(t(locale.value, "err_read_prefs", { err: String(error) }), "error");
+    pushToast(t(locale.value, "err_read_prefs", { err: String(error) }), "error");
   }
 }
 
-function setMessage(value: string, tone: "info" | "error" = "info") {
-  message.value = value;
-  messageTone.value = tone;
+function targetPanelWidth(): number {
+  const cols = preferences.value?.quota_columns ?? 4;
+  const visibleSources = new Set(quotas.value.map((item) => item.source));
+  if (isCompactPanel.value) {
+    for (const session of visibleCompactSessions.value) {
+      visibleSources.add(session.source);
+    }
+  }
+  const cardCount = visibleSources.size;
+  const effectiveCols = cardCount > 0 ? Math.min(cardCount, cols) : cols;
+  const stripWidth =
+    effectiveCols * 58 + Math.max(0, effectiveCols - 1) * 5 + 20;
+  const rounded = Math.ceil(stripWidth / 2) * 2;
+  return showSessionList.value
+    ? Math.max(248, rounded)
+    : Math.max(140, rounded);
 }
 
 async function fitPanelHeight() {
@@ -146,21 +163,22 @@ async function fitPanelHeight() {
   const content = panel.querySelector<HTMLElement>(".list-content");
   const quotaStrip = panel.querySelector<HTMLElement>(".quota-strip-wrap");
   const footer = panel.querySelector<HTMLElement>(".panel-footer");
-  const statusMessage = panel.querySelector<HTMLElement>(".message");
   if (!footer) return;
   const listHeight = content ? content.scrollHeight + 16 : 0;
   const target =
     listHeight +
     (quotaStrip?.offsetHeight ?? 0) +
     footer.offsetHeight +
-    (statusMessage?.offsetHeight ?? 0) +
     2;
   try {
-    await api.setPanelHeight(Math.round(Math.min(520, Math.max(96, target))));
+    await api.setPanelHeight(
+      Math.round(Math.min(680, Math.max(96, target))),
+      targetPanelWidth(),
+    );
   } catch {}
 }
 
-watch([sessions, quotas, message, preferences], () => {
+watch([sessions, quotas, preferences], () => {
   void fitPanelHeight();
 });
 
@@ -170,13 +188,11 @@ async function openSession(session: SessionView) {
   try {
     const result = await api.openSession(session);
     if (!result.ok) {
-      setMessage(result.message || t(locale.value, "err_open_failed_kept"), "error");
-    } else {
-      setMessage("");
+      pushToast(result.message || t(locale.value, "err_open_failed_kept"), "warning");
     }
     await refreshSessions();
   } catch (error) {
-    setMessage(t(locale.value, "err_open_failed_detail", { err: String(error) }), "error");
+    pushToast(t(locale.value, "err_open_failed_detail", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -187,10 +203,9 @@ async function dismissSession(session: SessionView) {
   busy.value = true;
   try {
     await api.dismissSession(session);
-    setMessage("");
     await refreshSessions();
   } catch (error) {
-    setMessage(t(locale.value, "err_dismiss_failed", { err: String(error) }), "error");
+    pushToast(t(locale.value, "err_dismiss_failed", { err: String(error) }), "error");
   } finally {
     busy.value = false;
   }
@@ -201,7 +216,30 @@ async function openSettings() {
     await api.openSettings();
     await api.hidePanel();
   } catch (error) {
-    setMessage(t(locale.value, "err_open_settings", { err: String(error) }), "error");
+    pushToast(t(locale.value, "err_open_settings", { err: String(error) }), "error");
+  }
+}
+
+async function saveQuotaOrder(nextOrder: string[]) {
+  const prevQuotas = [...quotas.value];
+  const prevOrder = preferences.value?.quota_source_order
+    ? [...preferences.value.quota_source_order]
+    : [];
+  const rank = new Map(nextOrder.map((source, idx) => [source, idx]));
+  quotas.value = [...quotas.value].sort(
+    (a, b) => (rank.get(a.source) ?? Number.MAX_SAFE_INTEGER) - (rank.get(b.source) ?? Number.MAX_SAFE_INTEGER),
+  );
+  if (preferences.value) {
+    preferences.value.quota_source_order = [...nextOrder];
+  }
+  try {
+    await api.setQuotaSourceOrder(nextOrder);
+  } catch (error) {
+    quotas.value = prevQuotas;
+    if (preferences.value) {
+      preferences.value.quota_source_order = prevOrder;
+    }
+    pushToast(t(locale.value, "msg_save_order_failed", { err: String(error) }), "error");
   }
 }
 
@@ -283,7 +321,7 @@ async function setupNotifications() {
           const result = await api.openSession({ source, session_id: sessionId });
           if (!result.ok) {
             if (matched?.supports_open) {
-              setMessage(result.message || t(locale.value, "err_open_failed_kept"), "error");
+              pushToast(result.message || t(locale.value, "err_open_failed_kept"), "warning");
             }
             await api.showPanel();
           }
@@ -355,8 +393,12 @@ onUnmounted(() => {
       :compact="isCompactPanel || sessions.length === 0"
       :compact-panel="isCompactPanel"
       :hover-mode="preferences?.quota_hover_mode ?? 'inline'"
+      :columns="preferences?.quota_columns ?? 4"
+      :hidden-sources="hiddenSources"
+      :source-order="preferences?.quota_source_order ?? []"
       :locale="locale"
       @open-source-session="openSession"
+      @reorder="saveQuotaOrder"
     />
 
     <section
@@ -382,13 +424,13 @@ onUnmounted(() => {
       </div>
     </section>
 
-    <p v-if="message" class="message" :class="messageTone" role="status">{{ message }}</p>
-
     <footer class="panel-footer">
       <button class="settings-row" type="button" @click="openSettings">
         <AppIcon class="gear" name="gear" />
         <span>{{ t(locale, "panel_settings") }}</span>
       </button>
     </footer>
+
+    <ToastHost placement="panel" />
   </main>
 </template>

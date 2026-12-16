@@ -17,7 +17,7 @@
         "title": "Irisport",
         "width": 268,
         "height": 520,
-        "minWidth": 268,
+        "minWidth": 140,
         "minHeight": 96,
         "resizable": false,
         "decorations": false,
@@ -35,7 +35,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["app"],
+    "targets": ["app", "dmg"],
     "icon": ["icons/icon.icns", "icons/icon.png"],
     "resources": ["bin/irisport-hook"],
     "macOS": {

@@ -348,9 +348,14 @@ fn normalize_event(
         }
         SourceArg::OpenCode => {
             let canonical_event = match event.as_str() {
-                "session.busy" | "UserPromptSubmit" => "UserPromptSubmit",
-                "session.idle" | "Stop" => "Stop",
-                "session.error" | "StopFailure" => "StopFailure",
+                "session.execution.started" | "session.busy" | "UserPromptSubmit" => {
+                    "UserPromptSubmit"
+                }
+                "session.execution.succeeded" | "session.idle" | "Stop" => "Stop",
+                "session.execution.failed" | "session.error" | "StopFailure" => "StopFailure",
+                "session.execution.interrupted" | "session.interrupted" | "Interrupt" => {
+                    "Interrupt"
+                }
                 _ => return None,
             };
             let turn_id = event_turn_id(payload, canonical_event, now);
@@ -1242,6 +1247,23 @@ mod tests {
         .unwrap();
         assert_eq!(opencode.event, "StopFailure");
         assert_eq!(opencode.source, "opencode");
+
+        for (raw_event, expected) in [
+            ("session.execution.started", "UserPromptSubmit"),
+            ("session.execution.succeeded", "Stop"),
+            ("session.execution.failed", "StopFailure"),
+            ("session.execution.interrupted", "Interrupt"),
+            ("session.interrupted", "Interrupt"),
+        ] {
+            let ev = normalize_event(
+                &json!({ "hook_event_name": raw_event, "sessionID": "oc-v2" }),
+                SourceArg::OpenCode,
+                300,
+            )
+            .unwrap();
+            assert_eq!(ev.event, expected);
+            assert_eq!(ev.source, "opencode");
+        }
 
         let pi = normalize_event(
             &json!({ "hook_event_name": "turn_end", "session_id": "pi-1" }),

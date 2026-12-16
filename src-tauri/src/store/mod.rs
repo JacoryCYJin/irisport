@@ -65,6 +65,7 @@ pub struct SessionView {
 pub struct SessionIdentity {
     pub source: String,
     pub session_id: String,
+    pub state: String,
 }
 
 #[derive(Clone)]
@@ -666,12 +667,13 @@ impl Store {
         let source = sources::canonical(source);
         let conn = self.lock()?;
         conn.query_row(
-            "SELECT 1 FROM sessions WHERE source = ?1 AND session_id = ?2",
+            "SELECT state FROM sessions WHERE source = ?1 AND session_id = ?2",
             params![source, session_id],
-            |_| {
+            |row| {
                 Ok(SessionIdentity {
                     source: source.to_string(),
                     session_id: session_id.to_string(),
+                    state: row.get(0)?,
                 })
             },
         )
@@ -1347,6 +1349,53 @@ impl Store {
     pub fn set_enabled_sources(&self, sources: &[String]) -> StoreResult<()> {
         let serialized = serde_json::to_string(sources).map_err(|error| error.to_string())?;
         self.meta_set("enabled_sources", &serialized)
+    }
+
+    pub fn hidden_panel_sources(&self) -> StoreResult<Vec<String>> {
+        let Some(raw) = self.meta_get("hidden_panel_sources")? else {
+            return Ok(Vec::new());
+        };
+        let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        Ok(list
+            .into_iter()
+            .map(|source| sources::canonical(&source).to_string())
+            .collect())
+    }
+
+    pub fn set_hidden_panel_sources(&self, sources: &[String]) -> StoreResult<()> {
+        let canonical: Vec<String> = sources
+            .iter()
+            .map(|source| sources::canonical(source).to_string())
+            .collect();
+        let serialized = serde_json::to_string(&canonical).map_err(|error| error.to_string())?;
+        self.meta_set("hidden_panel_sources", &serialized)
+    }
+
+    pub fn quota_source_order(&self) -> StoreResult<Vec<String>> {
+        let Some(raw) = self.meta_get("quota_source_order")? else {
+            return Ok(Vec::new());
+        };
+        let list: Vec<String> = serde_json::from_str(&raw).unwrap_or_default();
+        let mut clean = Vec::new();
+        for source in list {
+            let canonical = sources::canonical(&source);
+            if sources::ALL.contains(&canonical) && !clean.iter().any(|item| item == canonical) {
+                clean.push(canonical.to_string());
+            }
+        }
+        Ok(clean)
+    }
+
+    pub fn set_quota_source_order(&self, sources: &[String]) -> StoreResult<()> {
+        let mut clean = Vec::new();
+        for source in sources {
+            let canonical = sources::canonical(source);
+            if sources::ALL.contains(&canonical) && !clean.iter().any(|item| item == canonical) {
+                clean.push(canonical.to_string());
+            }
+        }
+        let serialized = serde_json::to_string(&clean).map_err(|error| error.to_string())?;
+        self.meta_set("quota_source_order", &serialized)
     }
 
     pub fn preference_bool(&self, key: &str, default: bool) -> bool {

@@ -1,70 +1,95 @@
 # Irisport
 
-macOS 菜单栏 AI 结果收件箱：统一接收 Codex、Kimi Code、WorkBuddy 与 Antigravity 的完成结果，集中查看并回到原任务。
+**macOS 菜单栏多 AI 编程 Agent 统一任务收件箱与额度状态面板。**
 
-`Iris` 来自希腊神话中的传信者伊里斯，`port` 是接收消息和回到原会话的入口。圆环与消息点图标也对应这一含义。
+同时开着 ChatGPT / Codex、Antigravity、Claude Code、Kimi Code 等多个 Agent 时，不用来回切窗口盯进度：在菜单栏统一看清谁在运行、谁卡在确认、谁已完成，以及还剩多少可用额度。
 
-## 行为
+`Iris` 来自希腊神话中的传信者伊里斯，`port` 是接收结果与回到原会话的入口。
 
-- 发送消息后任务立即以蓝点进入面板，右侧工作时间逐秒增长；完成后变为绿点并固定显示本轮总用时，成功查看后才消失。
-- 工作时间只显示计时，不添加“工作中”或“总用时”等说明文字，也不展示具体思考或工具跟踪内容。
-- 进行中任务始终保留；点击或 Codex 回跳不会收起任务，也不会改变其进行中或已读状态。
-- Codex 使用真实轮次 ID 拦截迟到的完成、失败和取消通知；Kimi 当前 Hook 不提供可用的真实轮次 ID，不使用程序生成的时间戳阻止正常结束；Kimi 后台任务完成不会改变主对话状态。
-- Codex 额度/API 失败可能没有 `Stop`；Irisport 使用模型请求失败信号补充检测，经过 5 秒重试宽限后结束任务，正常长任务不使用固定超时清理。
-- Codex 支持 `codex://` 原会话回跳，只有在原应用中实际查看聊天后，才通过可信已读回执清除提醒。
-- Kimi Code 与 WorkBuddy 不提供原会话回跳，不打开 CLI，也没有本地手动已读；只有在原应用查看后，并观察到真实“未读 → 已读”变化才清除提醒。
-- 打开面板或聚焦窗口不会改变提醒状态。
-- 新结果只在对应会话内重新标记为未读；同一会话连续结果只占一行。
-- 不同来源使用独立会话标识，相同的外部会话 ID 不会互相覆盖。
-- 已读记录在本地最多保留 7 天或 50 条；已读记录不显示在面板，未读和进行中的请求不受这两个上限影响。
-- 已消费事件处理完即删除；延迟日志最多保留 200 行。
-- 可选系统通知、通知声音、任务摘录和菜单栏未读数量；通知权限由用户显式授权。
-- 来源详情支持只读健康检查：应用、Hook 配置、执行文件、当前路径和真实事件验证分别显示；更新 Hooks 后需收到新的真实事件才恢复“已验证”，无任务活动不会误报断开。
+---
 
-## 来源
+## 核心特性
 
-Irisport 核心只处理提醒生命周期；来源差异集中在 `src-tauri/src/sources.rs`，事件和状态按来源隔离。
+- **多 Agent 统一收件箱**：提问发出即以蓝点进入面板并实时计时；完成转为绿点固定总耗时；等待审批以橙点提示；失败或中断自动收敛。
+- **额度与状态圆环（3/4/5 列自适应）**：
+  - 真实额度圆环（5h + 周双弧分段，低于 30% 平滑预警变色，悬停直接展示环内纯数字，可选切换详请浮窗）；
+  - 其余无官方余量接口或 BYOK Agent 展示柔和状态圆盘，不伪造额度上限；
+  - 支持长按卡片拖拽排序、按来源切换「在面板显示」、以及精简面板模式（仅保留顶部圆环与角标）。
+- **三语 & 浅深外观**：内置简体中文、繁體中文、English 切换，以及跟随系统 / 浅色 / 深色模式与全局快捷键 `⌥I`。
+- **勾选连接与快速验证**：支持设置页弹窗勾选要连接的已检测应用，以及「发送测试提醒」，10 秒确认系统通知生效。
 
-- **Codex**：状态与完成来自官方 hooks，`PreModelRequest` / `PostModelRequest` 补足模型失败状态，已读来自 Codex 已读回执，回跳使用 `codex://threads/<id>`；hooks 定义更新后可能需要在 Codex 中重新信任。
-- **Kimi Code**：使用官方 `TurnStarted`、`Stop`、`StopFailure`、`Interrupt` 与 `Notification/task.completed` hooks，支持 CLI 和桌面端共用会话；额外只读会话 `state.json` 中的真实 `cancelled` 状态，补偿遗漏的终止 Hook；不提供原会话回跳，已读只读桌面端 Local Storage 中 `kimi-web.unread` 的布尔状态及版本历史，以本轮开始时的序列号识别两次轮询之间发生的未读→已读转换。
-- **WorkBuddy**：使用 `~/.workbuddy/settings.json` 中的 `UserPromptSubmit` 与 `Stop` hooks，支持任务开始、完成和计时；额外只读 `workbuddy.db` 中明确的 `completed` 状态补偿遗漏的 Stop，其他状态不猜测；不提供原会话回跳，已读只读对应会话的 `unread` 状态。
-- **Antigravity**：使用 `~/.gemini/config/hooks.json` 中的 `PreInvocation` 与 `Stop` hooks，仅接收 Antigravity 桌面端会话的任务开始、完成、取消与失败状态；不提供原会话回跳，已读只读 `~/.gemini/antigravity/annotations/<id>.pbtxt` 的 `last_user_view_time`。
-- **Command Code**：官方 Stop hook 的完成事件已验证；已读和桌面会话回跳尚未解决，暂不启用提醒。
-- **ChatGPT 网页**：未找到允许且可信的完成/已读信号，保持待定。
+---
 
-## 配置安全
+## 支持的 12 家来源
 
-- Codex 配置：`~/.codex/hooks.json`。
-- Kimi Code 配置：`~/.kimi-code/config.toml`，遵循 `KIMI_CODE_HOME`。
-- WorkBuddy 配置：`~/.workbuddy/settings.json`，遵循 `WORKBUDDY_HOME`。
-- Antigravity 配置：`~/.gemini/config/hooks.json`，遵循 `ANTIGRAVITY_CONFIG_HOME` 与 `ANTIGRAVITY_HOME`。
-- 安装前备份已有配置；Kimi Code 使用保留格式和注释的 TOML 编辑。
-- 只添加或移除包含 Irisport 标识的 hooks，不修改其他来源规则。
+### 已深度验证（6 家）
 
-## 数据位置
+| 来源 | 任务状态与完成提醒 | 原应用回跳 | 已读自动同步 | 面板展示 |
+| --- | --- | --- | --- | --- |
+| **ChatGPT / Codex** | 官方 Hooks + 模型失败补偿 | `codex://` 原会话直达 | 可信已读回执 | 5h + 周双弧额度环 |
+| **Antigravity** | 官方 Hooks + 进程与日志补偿 | 聚焦宿主应用 | 原应用查看时间 + 前台边界 | 5h + 周双弧额度环 |
+| **Kimi Code** | 官方 Hooks + `state.json` 补偿 | 聚焦应用 | 可信未读→已读转换 | 柔和状态圆盘 |
+| **WorkBuddy** | 官方 Hooks + `workbuddy.db` 补偿 | 聚焦应用 | 可信未读→已读转换 | 柔和状态圆盘（含消耗统计） |
+| **Qoder / Qoder CN** | 官方 Hooks + `main.sqlite` 补偿 | 聚焦应用 | 可信未读→已读转换 | 柔和状态圆盘 |
+| **Claude (Code CLI)** | 官方 Hooks（含等待确认 `Waiting`） | 聚焦应用 | 面板手动清除 | 柔和状态圆盘 |
 
-- 应用数据：`~/Library/Application Support/Irisport/`
-- 事件收件箱：`~/Library/Application Support/Irisport/events/inbox/`（处理完即删除）
-- SQLite：`~/Library/Application Support/Irisport/irisport.sqlite3`
-- 延迟日志：`~/Library/Application Support/Irisport/logs/latency.jsonl`（最多 200 行）
+### 实验性接入 · Beta（6 家）
 
-完整对话和回复正文不写入 Irisport。旧版 `events/queue.jsonl` 在升级时排空并删除。
+> 以下来源已完成 Hook / 事件插件协议对接与单元测试；其中 **OpenCode** 已在本机完成真实事件实测，其余 5 家待对应宿主环境真实运行回归，欢迎测试反馈：
 
-## 开发
+| 来源 | 接入协议 | 回跳与已读 | 验证状态 |
+| --- | --- | --- | --- |
+| **OpenCode** `Beta` | `~/.config/opencode/plugins/irisport.js` | 聚焦终端宿主 / 点击回跳或手动清除 | 已实测真实事件 |
+| **Cursor** `Beta` | `~/.cursor/hooks.json` | 聚焦应用 / 点击回跳或手动清除 | 协议已接入（待实测） |
+| **Windsurf** `Beta` | `~/.codeium/windsurf/hooks.json` | 聚焦应用 / 点击回跳或手动清除 | 协议已接入（待实测） |
+| **Gemini CLI** `Beta` | `~/.gemini/settings.json` | 聚焦终端宿主 / 点击回跳或手动清除 | 协议已接入（待实测） |
+| **GitHub Copilot** `Beta` | `~/.copilot/hooks/irisport.json` | 聚焦终端宿主 / 点击回跳或手动清除 | 协议已接入（待实测） |
+| **Pi Agent** `Beta` | `~/.pi/agent/settings.json` + 本地转发扩展 | 聚焦终端宿主 / 点击回跳或手动清除 | 协议已接入（待实测） |
+
+---
+
+## 隐私与本地配置边界
+
+- **100% 本地运行**：仅版本检查时会请求 GitHub Releases API，不上传任何代码、会话或状态数据。
+- **不读对话正文与凭据**：Irisport 只记录会话标识、问题短摘录、起止时间与提醒状态；绝不读取完整聊天记录、`wire.jsonl` 或用户 API Key（包括 Pi / OpenCode 的 `auth.json`）。
+- **安全可逆的 Hook 写入**：所有配置均只在用户点击「连接」后才会写入，写入前自动备份原文件，仅增删带有 `irisport-hook.sh` 标识的条目，不覆盖你原有的其他 hooks 与注释。
+- **本地数据目录**：统一保存在 `~/Library/Application Support/Irisport/`（`events/inbox/` 消费即删，已读记录保留最多 7 天或 50 条）。
+
+---
+
+## 安装与未签名说明
+
+- **系统要求**：macOS 13.0+，当前预构建安装包面向 **Apple Silicon (arm64)**。
+- **Homebrew 安装（推荐）**：
 
 ```bash
-npm install
-npm run build
-cargo test --manifest-path src-tauri/Cargo.toml
-cargo test --manifest-path hook/Cargo.toml
-bash scripts/dev.sh start
-bash scripts/dev.sh status
-bash scripts/dev.sh stop
+brew install --cask irisport/tap/irisport
 ```
 
-构建可打开的开发版：
+- **手动安装**：从 [Releases](https://github.com/JacoryCYJin/irisport/releases) 下载 `.dmg` 后打开，将 `Irisport.app` 拖入 `/Applications`。
+- **首次打开提示处理**：目前安装包尚未进行 Apple 开发者签名公证。如果拖入 `/Applications` 后 macOS 提示“已损坏”或“无法验证开发者”，在终端执行一次即可正常打开：
 
 ```bash
+xattr -cr /Applications/Irisport.app
+```
+
+---
+
+## 本地开发与验证
+
+```bash
+# 安装依赖与同步 hook 二进制
+npm install
+bash scripts/prepare-hook.sh
+
+# 前端构建
+npm run build
+
+# 单元测试（主工程 + hook）
+cargo test --manifest-path src-tauri/Cargo.toml
+cargo test --manifest-path hook/Cargo.toml
+
+# 构建可打开的 macOS 开发版
 npm run tauri:build
 open src-tauri/target/release/bundle/macos/Irisport.app
 ```

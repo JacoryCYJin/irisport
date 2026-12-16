@@ -672,3 +672,39 @@ fn dismiss_all_sessions_clears_active_and_unread() {
     assert!(store.list_sessions().unwrap().is_empty());
     assert_eq!(store.count_unread().unwrap(), 0);
 }
+
+#[test]
+fn hidden_panel_sources_roundtrips_with_canonical_names() {
+    let store = store();
+    assert!(store.hidden_panel_sources().unwrap().is_empty());
+    store
+        .set_hidden_panel_sources(&["desktop".to_string(), "cursor".to_string()])
+        .unwrap();
+    assert_eq!(
+        store.hidden_panel_sources().unwrap(),
+        vec!["codex".to_string(), "cursor".to_string()]
+    );
+}
+
+#[test]
+fn quota_source_order_canonicalizes_deduplicates_and_filters_unknown() {
+    let store = store();
+    assert!(store.quota_source_order().unwrap().is_empty());
+    store
+        .set_quota_source_order(&[
+            "opencode".to_string(),
+            "desktop".to_string(),
+            "codex".to_string(),
+            "unknown-source".to_string(),
+            "qoder".to_string(),
+        ])
+        .unwrap();
+    assert_eq!(
+        store.quota_source_order().unwrap(),
+        vec![
+            "opencode".to_string(),
+            "codex".to_string(),
+            "qoder".to_string()
+        ]
+    );
+}

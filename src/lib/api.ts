@@ -34,6 +34,8 @@ export interface SourceStatus {
   supports_completion: boolean;
   supports_open: boolean;
   supports_auto_read: boolean;
+  experimental: boolean;
+  visible_in_panel: boolean;
   last_event_at: number | null;
   rejected_count: number;
   config_path: string;
@@ -57,6 +59,7 @@ export type BooleanPreferenceKey =
 export type ThemeMode = "system" | "light" | "dark";
 export type Locale = "zh-CN" | "zh-TW" | "en-US";
 export type QuotaHoverMode = "inline" | "popover";
+export type QuotaColumns = 3 | 4 | 5;
 
 export interface Preferences {
   show_unread_count: boolean;
@@ -69,6 +72,9 @@ export interface Preferences {
   theme: ThemeMode;
   locale: Locale;
   quota_hover_mode: QuotaHoverMode;
+  quota_columns: QuotaColumns;
+  hidden_panel_sources: string[];
+  quota_source_order: string[];
 }
 
 export interface UpdateCheckResult {
@@ -151,6 +157,8 @@ export const api = {
     invoke<AppStatus>("enable_source", { source }),
   disableSource: (source: string) =>
     invoke<AppStatus>("disable_source", { source }),
+  setSourcePanelVisible: (source: string, visible: boolean) =>
+    invoke<AppStatus>("set_source_panel_visible", { source, visible }),
   listQuotas: () => invoke<QuotaItem[]>("list_quotas"),
   appStatus: () => invoke<AppStatus>("app_status"),
   preferences: () => invoke<Preferences>("preferences"),
@@ -160,10 +168,14 @@ export const api = {
   setLocale: (locale: Locale) => invoke<void>("set_locale", { locale }),
   setQuotaHoverMode: (mode: QuotaHoverMode) =>
     invoke<void>("set_quota_hover_mode", { mode }),
+  setQuotaColumns: (columns: QuotaColumns) =>
+    invoke<void>("set_quota_columns", { columns }),
+  setQuotaSourceOrder: (sources: string[]) =>
+    invoke<void>("set_quota_source_order", { sources }),
   hidePanel: () => invoke<void>("hide_panel"),
   showPanel: () => invoke<void>("show_panel"),
-  setPanelHeight: (height: number) =>
-    invoke<void>("set_panel_height", { height }),
+  setPanelHeight: (height: number, width?: number) =>
+    invoke<void>("set_panel_height", { height, width }),
   openSettings: (section?: SettingsSection) =>
     invoke<void>("open_settings", { section }),
   openSource: (source: string) => invoke<void>("open_source", { source }),
