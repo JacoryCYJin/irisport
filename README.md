@@ -93,3 +93,9 @@ cargo test --manifest-path hook/Cargo.toml
 npm run tauri:build
 open src-tauri/target/release/bundle/macos/Irisport.app
 ```
+
+---
+
+## 许可
+
+[MITNC-1.0](LICENSE)
